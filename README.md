@@ -180,6 +180,17 @@ Réglages dans la fenêtre de digitalisation (panneau de gauche) :
 | Coupe horizontale | affiche sous l'élévation une coupe vue de dessus à la hauteur Z choisie (Maj+clic dans l'élévation pour la placer) : on y lit directement la profondeur des tableaux et des vitrages |
 | Profondeur des sommets saisis | sur le plan (0), profondeur fixe (ex. −0,20 m), ou automatique d'après les points autour du clic (médiane, le plus en avant ou le plus en retrait) : les sommets sont placés en 3D à cette profondeur |
 
+### Haute résolution pour une digitalisation fine
+
+| Réglage | Rôle |
+|---|---|
+| Résolution raster (jusqu'à 0,002 m) | finesse de la carte de relief à l'écran. Plus fine que l'espacement des points, les cellules sans point reprennent la valeur de la carte au pas de la densité : le détail fin apparaît là où le nuage est dense, sans criblage de trous |
+| Points affichés max. | par défaut tous les points de la bande (jusqu'à 1 million) en mode points ; augmenter pour les nuages très denses |
+| **Image HD…** (en haut à droite) | enregistre la vue actuelle, zoom compris, en PNG, PDF ou SVG au DPI choisi (300 par défaut, jusqu'à 1200). Le bouton disquette de la barre matplotlib reste à 100 DPI |
+| Pixel orthoimage + **Exporter l'orthoimage PNG + calage…** | image de la façade entière où 1 pixel = la taille choisie (0,005 m = 200 pixels par mètre), selon le mode d'affichage et l'échelle actuels, avec un fichier `.pgw`. Coordonnées : u le long de la façade en X, Z en Y, en mètres, comme dans la fenêtre de digitalisation. À insérer en fond dans AutoCAD (IMAGE, calée par le .pgw avec un outil de géoréférencement, ou à l'échelle 1 pixel = la taille choisie) ou dans QGIS |
+
+La finesse réelle reste limitée par la densité du nuage : avec un point tous les 2 cm, un pixel de 5 mm montre les bords plus nettement mais n'invente pas de détail plus petit que 2 cm.
+
 Les entités saisies hors du plan portent une propriété `profondeur` (ou `profondeur_min` / `profondeur_max`) dans le GeoJSON. La digitalisation sur une coupe X/Y/Z du SCU colore aussi les points selon leur distance au plan de coupe.
 
 Enfin, un petit plan parallèle à une façade, à moins de 0,6 m d'elle et avec moins d'un quart de ses points (plan des vitrages, garde-corps) n'est plus compté comme une façade à part : il fait partie du relief de la façade principale.
@@ -206,7 +217,7 @@ Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage d
 | `lidar_app/viewer.py` | scène 3D PyVista (`LidarScene`) et visionneuse autonome |
 | `lidar_app/main_window.py` | fenêtre principale Qt |
 | `lidar_app/digitize.py` | fenêtre de digitalisation 2D (façade ou coupe dans le SCU), réglages de relief |
-| `lidar_app/relief.py` | bande de profondeur autour d'une façade, carte de relief, ombrage, coupe |
+| `lidar_app/relief.py` | bande de profondeur autour d'une façade, carte de relief, ombrage, coupe, orthoimage PNG + calage |
 | `lidar_app/ucs.py` | SCU (repère utilisateur), coupes et plans de travail dans le SCU |
 | `lidar_app/navcube.py` | cube de navigation cliquable |
 | `demo_data.py` | générateur de nuage synthétique |

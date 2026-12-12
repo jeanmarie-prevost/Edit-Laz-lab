@@ -102,6 +102,32 @@ def depth_grid(uv: np.ndarray, depth: np.ndarray, res: float = 0.05,
     return grid.reshape(ny, nx), (u0, u0 + nx * res, v0, v0 + ny * res)
 
 
+def depth_grid_fine(uv: np.ndarray, depth: np.ndarray, res: float,
+                    base_res: float, stat: str = "front", fill: int = 1):
+    """Carte de relief à un pas ``res`` plus fin que l'espacement des points
+    sans la cribler de trous : les cellules fines vides prennent la valeur
+    d'une grille grossière (pas ``base_res``, multiple de ``res``, alignée).
+    Le détail fin est gardé là où le nuage est assez dense ; les vrais vides
+    (plus grands qu'une cellule grossière) restent vides.
+
+    Renvoie ``(grid, extent)`` comme ``depth_grid``."""
+    grid, ext = depth_grid(uv, depth, res, stat)
+    res = (ext[1] - ext[0]) / grid.shape[1]
+    k = int(np.ceil(base_res / res - 1e-9))
+    if k <= 1:
+        return fill_gaps(grid, fill), ext
+    ny, nx = grid.shape
+    cny, cnx = -(-ny // k), -(-nx // k)
+    coarse, _ = depth_grid(uv, depth, res * k, stat,
+                           bounds=(ext[0], ext[0] + cnx * k * res,
+                                   ext[2], ext[2] + cny * k * res))
+    coarse = fill_gaps(coarse, fill)
+    up = np.repeat(np.repeat(coarse, k, axis=0), k, axis=1)[:ny, :nx]
+    empty = np.isnan(grid)
+    grid[empty] = up[empty]
+    return grid, ext
+
+
 def fill_gaps(grid: np.ndarray, passes: int = 1) -> np.ndarray:
     """Comble les cellules vides isolées par la moyenne de leurs voisines
     (3 × 3), ``passes`` fois. Les grandes zones vides restent vides."""
@@ -161,3 +187,61 @@ def depth_at(uv: np.ndarray, depth: np.ndarray, u: float, v: float,
     if stat == "back":
         return float(d.min())
     return float(np.median(d))
+
+
+# ---------------------------------------------------------------------------
+# Orthoimage de façade (PNG + fichier de calage)
+# ---------------------------------------------------------------------------
+
+
+def relief_rgba(grid: np.ndarray, dmin: float, dmax: float,
+                cmap: str = "RdYlBu_r", shade: np.ndarray | None = None,
+                shade_mix: float = 0.45, color: bool = True) -> np.ndarray:
+    """Image RGBA (uint8) de la carte de relief, cellule pour pixel, ligne 0
+    en haut (prête à écrire en PNG). Cellules vides transparentes.
+
+    ``shade`` (même forme, 0–1) assombrit les couleurs (``shade_mix`` = part
+    de l'ombrage) ; ``color=False`` donne l'ombrage seul en niveaux de gris."""
+    from matplotlib import colormaps
+    from matplotlib.colors import Normalize
+
+    g = np.asarray(grid, dtype=np.float64)
+    if dmax <= dmin:
+        dmax = dmin + 0.01
+    if color:
+        rgba = colormaps[cmap](Normalize(dmin, dmax, clip=True)(g))
+    else:
+        rgba = np.ones(g.shape + (4,))
+    if shade is not None:
+        s = np.nan_to_num(np.asarray(shade, dtype=np.float64), nan=1.0)
+        k = (1 - shade_mix) + shade_mix * s if color else s
+        rgba[..., :3] *= k[..., None]
+    rgba[..., 3] = np.where(np.isnan(g), 0.0, 1.0)
+    return (np.clip(rgba[::-1], 0, 1) * 255).round().astype(np.uint8)
+
+
+def world_file_lines(extent, res: float) -> list[str]:
+    """Contenu d'un fichier de calage (.pgw) pour une image dont le pixel
+    (0, 0) est en haut à gauche de ``extent`` = (u0, u1, v0, v1)."""
+    u0, _u1, _v0, v1 = extent
+    return [f"{res:.10f}", "0.0", "0.0", f"{-res:.10f}",
+            f"{u0 + res / 2:.10f}", f"{v1 - res / 2:.10f}"]
+
+
+def write_orthoimage(path, rgba: np.ndarray, extent, res: float,
+                     dpi: float = 300.0) -> list[str]:
+    """Écrit l'image PNG et son fichier de calage ``.pgw`` (coordonnées du
+    plan de la façade : u en abscisse, Z en ordonnée, en mètres).
+    Renvoie la liste des fichiers écrits."""
+    from pathlib import Path
+
+    import matplotlib.image as mpimg
+
+    path = Path(path)
+    if path.suffix.lower() != ".png":
+        path = path.with_suffix(".png")
+    mpimg.imsave(str(path), rgba, dpi=dpi)
+    pgw = path.with_suffix(".pgw")
+    pgw.write_text("\n".join(world_file_lines(extent, res)) + "\n",
+                   encoding="ascii")
+    return [str(path), str(pgw)]

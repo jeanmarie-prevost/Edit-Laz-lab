@@ -25,8 +25,10 @@ from lidar_app.core import (Entity, auto_step, detect_facades, point_count, faca
                             uv_to_xyz, vertical_slice, write_geojson)
 from lidar_app.digitize import (DigitizerCore, auto_resolution,  # noqa: E402
                                 default_depth_range, facade_band)
-from lidar_app.relief import (depth_at, depth_grid, facade_band_indices,  # noqa: E402
-                              facade_depth, fill_gaps, hillshade, slice_mask)
+from lidar_app.relief import (depth_at, depth_grid, depth_grid_fine,  # noqa: E402
+                              facade_band_indices,
+                              facade_depth, fill_gaps, hillshade, relief_rgba,
+                              slice_mask, world_file_lines, write_orthoimage)
 from lidar_app.ucs import UCS, WorkPlane, ucs_slice  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="lidar_test_"))
@@ -528,6 +530,16 @@ def test_relief_small_helpers():
     grid, _ = depth_grid(uv, np.array([-0.2, 0.1, 0.0]), res=0.5,
                          stat="back", bounds=(0, 1, 0, 1))
     assert grid[0, 0] == -0.2
+    # Grille fine : un point tous les 10 cm, pixels de 2 cm sans trous.
+    uu, vv = np.meshgrid(np.arange(0, 2, 0.1) + 0.05, np.arange(0, 1, 0.1) + 0.05)
+    uv2 = np.column_stack([uu.ravel(), vv.ravel()])
+    dd = np.where(uv2[:, 0] > 1, -0.2, 0.0)
+    raw, _ = depth_grid(uv2, dd, 0.02)
+    fine, ext = depth_grid_fine(uv2, dd, 0.02, 0.1)
+    assert np.isnan(raw).mean() > 0.9 and not np.isnan(fine).any()
+    assert fine.shape == raw.shape
+    col = np.searchsorted(np.linspace(ext[0], ext[1], fine.shape[1] + 1), 1.5) - 1
+    assert np.allclose(fine[:, col], -0.2)
     assert slice_mask(np.array([0.9, 1.0, 1.2]), 1.0, 0.25).tolist() == \
         [True, True, False]
 
@@ -583,6 +595,61 @@ def test_relief_dialog_offscreen():
     assert dlg.vertex_depth(0, 0) == -0.12
     dlg.cb_zmode.setCurrentIndex(0)
     assert dlg.vertex_depth(*g) == 0.0
+    dlg.close()
+    app.processEvents()
+
+
+def test_orthoimage_png_and_world_file():
+    import matplotlib.image as mpimg
+    grid = np.array([[-0.2, 0.0, np.nan], [0.0, 0.05, 0.0]])  # ligne 0 = bas
+    rgba = relief_rgba(grid, -0.3, 0.3)
+    assert rgba.shape == (2, 3, 4) and rgba.dtype == np.uint8
+    assert rgba[1, 2, 3] == 0 and rgba[0, 0, 3] == 255  # vide : transparent
+    assert rgba[1, 0, 2] > rgba[1, 0, 0]  # retrait (bas gauche) : bleu
+    gray = relief_rgba(grid, -0.3, 0.3, shade=np.full(grid.shape, 0.5),
+                       color=False)
+    assert np.all(gray[0, 0, :3] == 128)
+    ext = (10.0, 10.3, 2.0, 2.2)
+    lines = world_file_lines(ext, 0.1)
+    assert float(lines[0]) == 0.1 and float(lines[3]) == -0.1
+    assert abs(float(lines[4]) - 10.05) < 1e-9 and abs(float(lines[5]) - 2.15) < 1e-9
+    files = write_orthoimage(TMP / "ortho", rgba, ext, 0.1)
+    assert files[0].endswith(".png") and files[1].endswith(".pgw")
+    back = mpimg.imread(files[0])
+    assert back.shape == (2, 3, 4)
+
+
+def test_relief_dialog_hd_exports():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from lidar_app.digitize import _dialog_class
+    except Exception as exc:
+        raise Skip(f"Qt indisponible : {exc}")
+    import matplotlib.image as mpimg
+    xyz, fs = relief_cloud()
+    f = [f for f in fs if abs(f.azimuth - 180) < 5][0]
+    pts, depth = facade_band(f, xyz)
+    plane = WorkPlane.from_facade(f)
+    dlg = _dialog_class()(plane, pts, depth=depth)
+    assert len(dlg.uv) == len(pts)  # tous les points affichés par défaut
+    dlg.sp_maxpts.setValue(50_000)
+    assert len(dlg.uv) <= 50_000
+    out = dlg.export_view(TMP / "vue.png", dpi=300)
+    h, w = mpimg.imread(out).shape[:2]
+    assert w >= 2900 and h >= 1700, (w, h)  # 10 × 6 pouces à 300 DPI
+    for i in (2, 3, 4):  # relief, relief + ombrage, ombrage seul
+        dlg.cb_display.setCurrentIndex(i)
+        rgba, ext, res = dlg.orthoimage(0.01)
+        assert res == 0.01
+        assert rgba.shape[1] == round((ext[1] - ext[0]) / 0.01)
+        assert rgba.shape[1] > 2000  # façade de 20 m (+ marges) à 1 cm
+    files = dlg.export_ortho(TMP / "facade.png", 0.02)
+    img = mpimg.imread(files[0])
+    assert img.shape[1] == round((ext[1] - ext[0]) / 0.02)
+    # Trous comblés automatiquement quand le pixel est plus fin que le nuage.
+    assert (img[..., 3] > 0).mean() > 0.6
     dlg.close()
     app.processEvents()
 

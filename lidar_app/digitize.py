@@ -125,11 +125,13 @@ def _dialog_class():
     from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
     from matplotlib.figure import Figure
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                    QDialogButtonBox, QDoubleSpinBox,
-                                   QFormLayout, QGroupBox, QHBoxLayout,
-                                   QLabel, QRadioButton, QScrollArea,
-                                   QVBoxLayout, QWidget)
+                                   QFileDialog, QFormLayout, QGroupBox,
+                                   QHBoxLayout, QInputDialog, QLabel,
+                                   QMessageBox, QPushButton, QRadioButton,
+                                   QScrollArea, QSpinBox, QVBoxLayout,
+                                   QWidget)
 
     from . import relief
 
@@ -149,7 +151,7 @@ def _dialog_class():
         carte de relief, ombrage, coupe horizontale et profondeur de saisie."""
 
         def __init__(self, plane: WorkPlane, pts: np.ndarray, parent=None,
-                     max_points: int = 400_000, depth: np.ndarray | None = None):
+                     max_points: int = 1_000_000, depth: np.ndarray | None = None):
             super().__init__(parent)
             self.setWindowTitle(f"Digitalisation — {plane.title}")
             self.resize(1350, 820)
@@ -160,9 +162,8 @@ def _dialog_class():
             self.uv_all = plane.project(pts) if len(pts) else np.zeros((0, 2))
             self.depth_all = (np.asarray(depth, dtype=np.float64)
                               if self.has_depth else np.zeros(len(pts)))
-            step = max(1, int(np.ceil(len(pts) / max_points)))
-            self.uv = self.uv_all[::step]
-            self.depth = self.depth_all[::step]
+            self._subsample(max_points)
+            self._base_res = auto_resolution(self.uv_all)  # pas « naturel »
             self._overlay = []
             self._last_depth = None
 
@@ -188,6 +189,11 @@ def _dialog_class():
             top.addWidget(self.rb_line)
             top.addStretch(1)
             top.addWidget(self.info)
+            b = QPushButton("Image HD…")
+            b.setToolTip("Enregistre la vue actuelle (zoom compris) en PNG, "
+                         "PDF ou SVG à la résolution choisie (DPI)")
+            b.clicked.connect(self.export_view_dialog)
+            top.addWidget(b)
             center = QVBoxLayout()
             center.addLayout(top)
             center.addWidget(self.toolbar)
@@ -245,7 +251,7 @@ def _dialog_class():
             f.addRow(self.ck_clip)
             self.sp_psize = dspin(0.1, 20, 1.0, 0.2, 1, " px")
             f.addRow("Taille des points", self.sp_psize)
-            self.sp_res = dspin(0.005, 1.0, auto_resolution(self.uv_all),
+            self.sp_res = dspin(0.002, 1.0, auto_resolution(self.uv_all),
                                 0.005, 3)
             self.sp_res.setToolTip("Taille des cellules de la carte de relief. "
                                    "Plus petit = plus de détails mais plus de "
@@ -297,6 +303,35 @@ def _dialog_class():
             f.addRow("Rayon de recherche", self.sp_zrad)
             v.addWidget(g)
 
+            g = QGroupBox("Finesse et export haute résolution")
+            f = QFormLayout(g)
+            self.sp_maxpts = QSpinBox()
+            self.sp_maxpts.setRange(50_000, 50_000_000)
+            self.sp_maxpts.setSingleStep(500_000)
+            self.sp_maxpts.setValue(len(self.uv))
+            self.sp_maxpts.setGroupSeparatorShown(True)
+            self.sp_maxpts.setKeyboardTracking(False)
+            self.sp_maxpts.setToolTip("Points dessinés en mode points (la carte "
+                                      "de relief utilise toujours tous les "
+                                      "points). Plus = plus fin, plus lent.")
+            self.sp_maxpts.valueChanged.connect(self._on_maxpts)
+            f.addRow("Points affichés max.", self.sp_maxpts)
+            self.sp_ortho_res = dspin(0.001, 0.5,
+                                      min(0.01, auto_resolution(self.uv_all)),
+                                      0.001, 3)
+            self.sp_ortho_res.setToolTip(
+                "Taille d'un pixel de l'orthoimage. 0,005 m = 200 pixels par "
+                "mètre. Plus petit que l'espacement des points = trous "
+                "(compensés par « Combler les trous »).")
+            f.addRow("Pixel orthoimage", self.sp_ortho_res)
+            b = QPushButton("Exporter l'orthoimage PNG + calage…")
+            b.setToolTip("Image de la façade entière, 1 pixel = la taille "
+                         "choisie, avec fichier .pgw : à caler en fond dans "
+                         "AutoCAD ou QGIS pour digitaliser finement.")
+            b.clicked.connect(self.export_ortho_dialog)
+            f.addRow(b)
+            v.addWidget(g)
+
             lb = QLabel(f"{len(d):,} points dans la bande "
                         f"(profondeur {dmin:+.2f} à {dmax:+.2f} m)"
                         .replace(",", "\u202f"))
@@ -313,6 +348,82 @@ def _dialog_class():
             self.ck_clip.toggled.connect(lambda *_: self._draw())
             self.ck_prof.toggled.connect(lambda *_: self._draw())
             return w
+
+        # ------------------------------------------------------ finesse
+        def _subsample(self, max_points: int):
+            step = max(1, int(np.ceil(len(self.uv_all) / max(1, max_points))))
+            self.uv = self.uv_all[::step]
+            self.depth = self.depth_all[::step]
+
+        def _on_maxpts(self, n):
+            self._subsample(int(n))
+            self._draw()
+
+        # ------------------------------------------------------ export
+        def export_view(self, path, dpi: int = 300) -> str:
+            """Enregistre la figure (vue courante, zoom compris)."""
+            self.fig.savefig(str(path), dpi=dpi)
+            return str(path)
+
+        def export_view_dialog(self):
+            dpi, ok = QInputDialog.getInt(
+                self, "Image HD", "Résolution (DPI) :", 300, 72, 1200, 50)
+            if not ok:
+                return
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Enregistrer la vue", "facade.png",
+                "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)")
+            if path:
+                self.export_view(path, dpi)
+                w, h = self.fig.get_size_inches() * dpi
+                QMessageBox.information(
+                    self, "Image HD", f"Enregistré : {path}\n"
+                    f"({int(w)} × {int(h)} pixels pour un PNG)")
+
+        def orthoimage(self, res: float | None = None):
+            """Orthoimage de la façade (RGBA, étendue) selon le mode
+            d'affichage, l'échelle et les réglages d'ombrage actuels."""
+            res = float(res or self.sp_ortho_res.value())
+            m = self._clip_mask(self.depth_all)
+            # Pixel plus fin que le nuage : les pixels sans point prennent la
+            # valeur de la carte au pas de la densité (pas de criblage).
+            grid, ext = relief.depth_grid_fine(
+                self.uv_all[m], self.depth_all[m], res,
+                self._base_res, self.cb_stat.currentData(),
+                int(self.sp_fill.value()))
+            res = (ext[1] - ext[0]) / grid.shape[1]  # garde-fou mémoire
+            mode = self._mode()
+            shade = None
+            if mode in ("shade", "shade_only"):
+                shade = relief.hillshade(grid, res, self.sp_az.value(), 45.0,
+                                         self.sp_exag.value())
+            rgba = relief.relief_rgba(grid, self.sp_dmin.value(),
+                                      self.sp_dmax.value(), DEPTH_CMAP, shade,
+                                      color=mode != "shade_only")
+            return rgba, ext, res
+
+        def export_ortho(self, path, res: float | None = None) -> list[str]:
+            rgba, ext, res = self.orthoimage(res)
+            return relief.write_orthoimage(path, rgba, ext, res)
+
+        def export_ortho_dialog(self):
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Exporter l'orthoimage", "facade_relief.png",
+                "PNG + calage (*.png)")
+            if not path:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                rgba, ext, res = self.orthoimage()
+                files = relief.write_orthoimage(path, rgba, ext, res)
+                h, w = rgba.shape[:2]
+            finally:
+                QApplication.restoreOverrideCursor()
+            QMessageBox.information(
+                self, "Orthoimage",
+                f"{w} × {h} pixels écrits :\n" + "\n".join(files) +
+                "\n\nCoordonnées du calage : u le long de la façade (X) et "
+                "Z (Y), en mètres, comme dans cette fenêtre.")
 
         # ------------------------------------------------------ saisie
         def _set_mode(self, mode):
@@ -420,9 +531,10 @@ def _dialog_class():
             else:
                 m = self._clip_mask(self.depth_all)
                 res = self.sp_res.value()
-                grid, ext = relief.depth_grid(self.uv_all[m], self.depth_all[m],
-                                              res, self.cb_stat.currentData())
-                grid = relief.fill_gaps(grid, int(self.sp_fill.value()))
+                grid, ext = relief.depth_grid_fine(
+                    self.uv_all[m], self.depth_all[m], res, self._base_res,
+                    self.cb_stat.currentData(), int(self.sp_fill.value()))
+                res = (ext[1] - ext[0]) / grid.shape[1]
                 if mode in ("shade", "shade_only"):
                     sh = relief.hillshade(grid, res, self.sp_az.value(),
                                           45.0, self.sp_exag.value())
