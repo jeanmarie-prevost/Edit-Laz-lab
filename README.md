@@ -184,10 +184,10 @@ Réglages dans la fenêtre de digitalisation (panneau de gauche) :
 
 | Réglage | Rôle |
 |---|---|
-| Résolution raster (jusqu'à 0,002 m) | finesse de la carte de relief à l'écran. Plus fine que l'espacement des points, les cellules sans point reprennent la valeur de la carte au pas de la densité : le détail fin apparaît là où le nuage est dense, sans criblage de trous |
+| Résolution raster (jusqu'à 0,002 m) | finesse de la carte de relief à l'écran, par défaut la moitié de l'espacement des points. Les cellules sans point sont remplies depuis les points voisins (sur environ un espacement) : bords nets, pas de gros carrés, et les vrais vides restent vides |
 | Points affichés max. | par défaut tous les points de la bande (jusqu'à 1 million) en mode points ; augmenter pour les nuages très denses |
-| **Image HD…** (en haut à droite) | enregistre la vue actuelle, zoom compris, en PNG, PDF ou SVG au DPI choisi (300 par défaut, jusqu'à 1200). Le bouton disquette de la barre matplotlib reste à 100 DPI |
-| Pixel orthoimage + **Exporter l'orthoimage PNG + calage…** | image de la façade entière où 1 pixel = la taille choisie (0,005 m = 200 pixels par mètre), selon le mode d'affichage et l'échelle actuels, avec un fichier `.pgw`. Coordonnées : u le long de la façade en X, Z en Y, en mètres, comme dans la fenêtre de digitalisation. À insérer en fond dans AutoCAD (IMAGE, calée par le .pgw avec un outil de géoréférencement, ou à l'échelle 1 pixel = la taille choisie) ou dans QGIS |
+| **Image HD…** (en haut à droite) | enregistre la vue actuelle, zoom compris, en PNG, PDF ou SVG avec la largeur choisie en pixels (6000 par défaut, jusqu'à 30 000), quelle que soit la taille de la fenêtre. La carte de relief est recalculée pour l'image (une cellule par pixel, 2 mm au plus fin). Le DPI règle la taille des textes. Le bouton disquette de la barre matplotlib, lui, reste à la taille de l'écran |
+| Pixel orthoimage + **Exporter l'orthoimage PNG + calage…** | image de la façade entière où 1 pixel = la taille choisie (0,005 m par défaut = 200 pixels par mètre), selon le mode d'affichage et l'échelle actuels, avec un fichier `.pgw`. Coordonnées : u le long de la façade en X, Z en Y, en mètres, comme dans la fenêtre de digitalisation. À insérer en fond dans AutoCAD (IMAGE, calée par le .pgw avec un outil de géoréférencement, ou à l'échelle 1 pixel = la taille choisie) ou dans QGIS |
 
 La finesse réelle reste limitée par la densité du nuage : avec un point tous les 2 cm, un pixel de 5 mm montre les bords plus nettement mais n'invente pas de détail plus petit que 2 cm.
 

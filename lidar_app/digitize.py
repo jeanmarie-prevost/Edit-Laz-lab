@@ -119,6 +119,14 @@ def auto_resolution(uv: np.ndarray) -> float:
     return float(np.clip(np.ceil(1.5 * spacing * 100) / 100, 0.01, 0.5))
 
 
+def fine_resolution(uv: np.ndarray) -> float:
+    """Résolution d'affichage fine : la moitié de l'espacement moyen des
+    points (les cellules vides sont remplies depuis les points voisins),
+    arrondie au millimètre, entre 2 mm et 10 cm."""
+    spacing = auto_resolution(uv) / 1.5
+    return float(np.clip(np.round(spacing / 2, 3), 0.002, 0.1))
+
+
 def _dialog_class():
     """Construit la classe Qt à la demande (pas d'import Qt pour les tests)."""
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -164,6 +172,8 @@ def _dialog_class():
                               if self.has_depth else np.zeros(len(pts)))
             self._subsample(max_points)
             self._base_res = auto_resolution(self.uv_all)  # pas « naturel »
+            self._export_res = None  # pas du relief pendant un export HD
+            self._grid_cache = None  # dernière carte de relief calculée
             self._overlay = []
             self._last_depth = None
 
@@ -251,7 +261,7 @@ def _dialog_class():
             f.addRow(self.ck_clip)
             self.sp_psize = dspin(0.1, 20, 1.0, 0.2, 1, " px")
             f.addRow("Taille des points", self.sp_psize)
-            self.sp_res = dspin(0.002, 1.0, auto_resolution(self.uv_all),
+            self.sp_res = dspin(0.002, 1.0, fine_resolution(self.uv_all),
                                 0.005, 3)
             self.sp_res.setToolTip("Taille des cellules de la carte de relief. "
                                    "Plus petit = plus de détails mais plus de "
@@ -317,7 +327,7 @@ def _dialog_class():
             self.sp_maxpts.valueChanged.connect(self._on_maxpts)
             f.addRow("Points affichés max.", self.sp_maxpts)
             self.sp_ortho_res = dspin(0.001, 0.5,
-                                      min(0.01, auto_resolution(self.uv_all)),
+                                      min(0.005, fine_resolution(self.uv_all)),
                                       0.001, 3)
             self.sp_ortho_res.setToolTip(
                 "Taille d'un pixel de l'orthoimage. 0,005 m = 200 pixels par "
@@ -360,25 +370,62 @@ def _dialog_class():
             self._draw()
 
         # ------------------------------------------------------ export
-        def export_view(self, path, dpi: int = 300) -> str:
-            """Enregistre la figure (vue courante, zoom compris)."""
-            self.fig.savefig(str(path), dpi=dpi)
+        def export_view(self, path, dpi: int = 300,
+                        width_px: int | None = 6000) -> str:
+            """Enregistre la vue courante (zoom compris) avec ``width_px``
+            pixels de large à ``dpi``, quelle que soit la taille de la
+            fenêtre à l'écran (même proportions). ``width_px=None`` : taille
+            de la fenêtre. Le relief est recalculé pour l'image : une cellule
+            de carte ne couvre pas plus d'un pixel de l'image (dans la
+            limite de la résolution raster minimale, 2 mm)."""
+            fig = self.fig
+            size = fig.get_size_inches().copy()
+            target = size
+            if width_px:
+                target = size * (width_px / dpi) / size[0]
+            res0 = self._export_res
+            try:
+                fig.set_size_inches(target, forward=False)
+                if width_px and self._mode() not in ("gray", "points"):
+                    x0, x1 = self.ax.get_xlim()
+                    bbox = self.ax.get_window_extent()
+                    px = max(1.0, bbox.width * dpi / fig.dpi)
+                    self._export_res = max(0.002, abs(x1 - x0) / px)
+                    self._draw()
+                fig.savefig(str(path), dpi=dpi)
+            finally:
+                self._export_res = res0
+                fig.set_size_inches(size, forward=False)
+                self._draw()
             return str(path)
 
         def export_view_dialog(self):
+            w, h = self.fig.get_size_inches()
+            width, ok = QInputDialog.getInt(
+                self, "Image HD",
+                "Largeur de l'image (pixels) :\n"
+                f"(hauteur ≈ {int(h / w * 6000)} px pour 6000 px de large)",
+                6000, 500, 30000, 500)
+            if not ok:
+                return
             dpi, ok = QInputDialog.getInt(
-                self, "Image HD", "Résolution (DPI) :", 300, 72, 1200, 50)
+                self, "Image HD", "Résolution (DPI, taille des textes) :",
+                300, 72, 1200, 50)
             if not ok:
                 return
             path, _ = QFileDialog.getSaveFileName(
                 self, "Enregistrer la vue", "facade.png",
                 "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)")
-            if path:
-                self.export_view(path, dpi)
-                w, h = self.fig.get_size_inches() * dpi
-                QMessageBox.information(
-                    self, "Image HD", f"Enregistré : {path}\n"
-                    f"({int(w)} × {int(h)} pixels pour un PNG)")
+            if not path:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self.export_view(path, dpi, width)
+            finally:
+                QApplication.restoreOverrideCursor()
+            QMessageBox.information(
+                self, "Image HD", f"Enregistré : {path}\n"
+                f"{width} × {int(width * h / w)} pixels à {dpi} DPI")
 
         def orthoimage(self, res: float | None = None):
             """Orthoimage de la façade (RGBA, étendue) selon le mode
@@ -531,19 +578,31 @@ def _dialog_class():
             else:
                 m = self._clip_mask(self.depth_all)
                 res = self.sp_res.value()
-                grid, ext = relief.depth_grid_fine(
-                    self.uv_all[m], self.depth_all[m], res, self._base_res,
-                    self.cb_stat.currentData(), int(self.sp_fill.value()))
+                if self._export_res:
+                    res = min(res, self._export_res)
+                key = (res, self.cb_stat.currentData(),
+                       int(self.sp_fill.value()), self.ck_clip.isChecked(),
+                       self.sp_dmin.value(), self.sp_dmax.value())
+                if key[3] is False:
+                    key = key[:4]  # l'échelle ne change pas la grille
+                if self._grid_cache and self._grid_cache[0] == key:
+                    grid, ext = self._grid_cache[1]
+                else:
+                    grid, ext = relief.depth_grid_fine(
+                        self.uv_all[m], self.depth_all[m], res,
+                        self._base_res, self.cb_stat.currentData(),
+                        int(self.sp_fill.value()))
+                    self._grid_cache = (key, (grid, ext))
                 res = (ext[1] - ext[0]) / grid.shape[1]
                 if mode in ("shade", "shade_only"):
                     sh = relief.hillshade(grid, res, self.sp_az.value(),
                                           45.0, self.sp_exag.value())
                     ax.imshow(sh, origin="lower", extent=ext, cmap="gray",
-                              vmin=0, vmax=1, interpolation="nearest")
+                              vmin=0, vmax=1, interpolation="antialiased")
                 if mode != "shade_only":
                     mappable = ax.imshow(
                         grid, origin="lower", extent=ext, cmap=DEPTH_CMAP,
-                        norm=self._norm(), interpolation="nearest",
+                        norm=self._norm(), interpolation="antialiased",
                         alpha=0.55 if mode == "shade" else 1.0)
             if mappable is not None:
                 cb = fig.colorbar(mappable, ax=[a for a in (ax, self.ax_prof)

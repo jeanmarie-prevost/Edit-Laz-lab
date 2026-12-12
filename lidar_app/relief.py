@@ -102,30 +102,56 @@ def depth_grid(uv: np.ndarray, depth: np.ndarray, res: float = 0.05,
     return grid.reshape(ny, nx), (u0, u0 + nx * res, v0, v0 + ny * res)
 
 
+def grow_fill(grid: np.ndarray, passes: int) -> np.ndarray:
+    """Remplit les cellules vides par croissance depuis les cellules pleines
+    (moyenne des voisines remplies, 8-connexité), ``passes`` fois : chaque
+    passe avance d'une cellule. Les bords suivent les points (pas de blocs)
+    et les vides plus larges que ``2 × passes`` cellules restent vides.
+    Travaille en place par décalages : mémoire = quelques grilles."""
+    g = np.array(grid, dtype=np.float32)
+    ny, nx = g.shape
+    for _ in range(max(0, int(passes))):
+        empty = np.isnan(g)
+        if not empty.any():
+            break
+        val = np.where(empty, 0, g).astype(np.float32)
+        has = (~empty).astype(np.float32)
+        tot = np.zeros_like(val)
+        cnt = np.zeros_like(val)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                ys = slice(max(dy, 0), ny + min(dy, 0))
+                yd = slice(max(-dy, 0), ny + min(-dy, 0))
+                xs = slice(max(dx, 0), nx + min(dx, 0))
+                xd = slice(max(-dx, 0), nx + min(-dx, 0))
+                tot[yd, xd] += val[ys, xs]
+                cnt[yd, xd] += has[ys, xs]
+        fill = empty & (cnt > 0)
+        if not fill.any():
+            break
+        g[fill] = tot[fill] / cnt[fill]
+    return g.astype(np.float64)
+
+
 def depth_grid_fine(uv: np.ndarray, depth: np.ndarray, res: float,
                     base_res: float, stat: str = "front", fill: int = 1):
     """Carte de relief à un pas ``res`` plus fin que l'espacement des points
-    sans la cribler de trous : les cellules fines vides prennent la valeur
-    d'une grille grossière (pas ``base_res``, multiple de ``res``, alignée).
-    Le détail fin est gardé là où le nuage est assez dense ; les vrais vides
-    (plus grands qu'une cellule grossière) restent vides.
+    (``base_res``) sans la cribler de trous : les cellules vides sont
+    remplies par croissance depuis les points voisins, sur une distance de
+    l'ordre de l'espacement des points (``grow_fill``). Le détail fin est
+    gardé là où le nuage est dense, les bords restent nets (pas de blocs) et
+    les vrais vides restent vides. ``fill`` ajoute des passes.
 
     Renvoie ``(grid, extent)`` comme ``depth_grid``."""
     grid, ext = depth_grid(uv, depth, res, stat)
     res = (ext[1] - ext[0]) / grid.shape[1]
     k = int(np.ceil(base_res / res - 1e-9))
+    passes = max(1, k) + max(0, int(fill)) - 1
     if k <= 1:
         return fill_gaps(grid, fill), ext
-    ny, nx = grid.shape
-    cny, cnx = -(-ny // k), -(-nx // k)
-    coarse, _ = depth_grid(uv, depth, res * k, stat,
-                           bounds=(ext[0], ext[0] + cnx * k * res,
-                                   ext[2], ext[2] + cny * k * res))
-    coarse = fill_gaps(coarse, fill)
-    up = np.repeat(np.repeat(coarse, k, axis=0), k, axis=1)[:ny, :nx]
-    empty = np.isnan(grid)
-    grid[empty] = up[empty]
-    return grid, ext
+    return grow_fill(grid, min(passes, 40)), ext
 
 
 def fill_gaps(grid: np.ndarray, passes: int = 1) -> np.ndarray:

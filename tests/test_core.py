@@ -530,6 +530,12 @@ def test_relief_small_helpers():
     grid, _ = depth_grid(uv, np.array([-0.2, 0.1, 0.0]), res=0.5,
                          stat="back", bounds=(0, 1, 0, 1))
     assert grid[0, 0] == -0.2
+    # Croissance : bords sans blocs, grands vides gardés.
+    from lidar_app.relief import grow_fill
+    g = np.full((20, 20), np.nan)
+    g[10, 10] = 1.0
+    out = grow_fill(g, 3)
+    assert np.allclose(out[7:14, 7:14], 1.0) and np.isnan(out[0, 0])
     # Grille fine : un point tous les 10 cm, pixels de 2 cm sans trous.
     uu, vv = np.meshgrid(np.arange(0, 2, 0.1) + 0.05, np.arange(0, 1, 0.1) + 0.05)
     uv2 = np.column_stack([uu.ravel(), vv.ravel()])
@@ -636,9 +642,17 @@ def test_relief_dialog_hd_exports():
     assert len(dlg.uv) == len(pts)  # tous les points affichés par défaut
     dlg.sp_maxpts.setValue(50_000)
     assert len(dlg.uv) <= 50_000
-    out = dlg.export_view(TMP / "vue.png", dpi=300)
+    # Largeur en pixels indépendante de la taille de la fenêtre.
+    size = tuple(dlg.fig.get_size_inches())
+    dlg.cb_display.setCurrentIndex(2)
+    dlg.ax.set_xlim(-4.6, -1.4)
+    dlg.ax.set_ylim(0.6, 2.5)
+    out = dlg.export_view(TMP / "vue.png", dpi=300, width_px=4000)
     h, w = mpimg.imread(out).shape[:2]
-    assert w >= 2900 and h >= 1700, (w, h)  # 10 × 6 pouces à 300 DPI
+    assert abs(w - 4000) <= 2 and h > 1000, (w, h)
+    assert tuple(dlg.fig.get_size_inches()) == size  # fenêtre inchangée
+    assert dlg._export_res is None
+    assert np.allclose(dlg.ax.get_xlim(), (-4.6, -1.4))
     for i in (2, 3, 4):  # relief, relief + ombrage, ombrage seul
         dlg.cb_display.setCurrentIndex(i)
         rgba, ext, res = dlg.orthoimage(0.01)
