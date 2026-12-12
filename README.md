@@ -82,9 +82,41 @@ python -m lidar_app.viewer sample.laz --facades --screenshot vue.png   # rendu h
 | `y` / `Y` | coupe verticale Y = const : active, puis −/+ un pas |
 | `c` | nuage complet |
 | `f` | façades affichées / masquées |
+| `h` | vue Accueil (ISO Sud-Ouest) |
+| Échap | annule la saisie de points (SCU 3 points) |
 | Souris | gauche = rotation, molette = zoom, Maj + gauche (ou molette enfoncée) = déplacement |
 
 Le pas de déplacement se règle dans le panneau (« Pas clavier », 0,5 m par défaut).
+
+### Cube de navigation
+
+Un cube est affiché en haut à droite de la vue 3D, comme dans les logiciels de CAO. Il tourne avec la caméra ; la zone survolée s'éclaire en bleu et son nom s'affiche dans la barre d'état.
+
+- clic sur une **face** (HAUT, BAS, AVANT, ARRIERE, GAUCHE, DROITE) : vue orthogonale ;
+- clic sur une **arête** : vue à 45° entre deux faces ;
+- clic sur un **coin** : vue isométrique.
+
+La vue est recadrée sur le nuage à chaque clic. Menu **Vue** : vues standard nommées, vue Accueil (`h`), projection parallèle (utile pour les vues de face), affichage du cube. Convention : AVANT = côté −Y (on regarde vers le Nord), DROITE = côté +X. Les faces du cube suivent le **SCU courant**.
+
+### SCU (système de coordonnées utilisateur)
+
+L'icône SCU (X rouge, Y vert, Z bleu) est posée à l'origine du SCU, ou au coin du nuage en SCG. Panneau **SCU** :
+
+| Bouton | SCU obtenu |
+|---|---|
+| SCG | système général (coordonnées du fichier) |
+| 3 points… | cliquez dans la vue 3D l'origine, un point sur l'axe X, puis un point du plan XY côté Y positif (le point du nuage le plus proche est pris) |
+| Origine / rotation… | origine saisie au clavier et rotation autour de Z |
+| Sur la façade (plan) | X le long de la façade sélectionnée, Z vertical, origine au pied du coin gauche : vu de dessus la façade est en bas, la vue AVANT la montre de face |
+| Sur la façade (élévation) | plan XY = plan de la façade (Y vers le haut, Z vers l'extérieur) |
+
+Le SCU sert à :
+
+- **coupes** : la tranche Z est parallèle au plan XY du SCU, les coupes X et Y à ses plans verticaux ; les positions sont en coordonnées SCU. Avec un SCU sur une façade, la coupe Y découpe le mur dans son épaisseur et la coupe X le traverse perpendiculairement ;
+- **digitalisation** : « Digitaliser sur la coupe courante (SCU) » ouvre la coupe à plat (coupe Z : vue en plan ; coupe Y : élévation vue de l'avant ; coupe X : vue de droite ; nuage complet : plan XY du SCU). Les entités sont replacées en 3D sur le plan de coupe ;
+- **export** : par défaut les coordonnées restent réelles (SCG) et le SCU est enregistré dans le DXF comme SCU nommé `LIDAR_…` (rappel dans AutoCAD par `SCU` › Nommé, ou `GESTSCU`). La case « Coordonnées exportées dans le SCU courant » écrit au contraire les coordonnées locales (le CRS n'est alors pas mis dans le GeoJSON).
+
+Changer de SCU passe la vue en plan du SCU. Le SCU revient au SCG à l'ouverture d'un nouveau fichier.
 
 ## Gros fichiers
 
@@ -128,7 +160,7 @@ Les tests n'ont pas besoin d'écran :
 python tests/test_core.py      # ou : python -m pytest tests
 ```
 
-Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON. Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
+Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON, les conversions SCU et les vues du cube de navigation. Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
 
 ## Organisation du code
 
@@ -139,7 +171,9 @@ Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage d
 | `lidar_app/dxf_io.py` | écriture / relecture DXF |
 | `lidar_app/viewer.py` | scène 3D PyVista (`LidarScene`) et visionneuse autonome |
 | `lidar_app/main_window.py` | fenêtre principale Qt |
-| `lidar_app/digitize.py` | fenêtre de digitalisation 2D d'une façade |
+| `lidar_app/digitize.py` | fenêtre de digitalisation 2D (façade ou coupe dans le SCU) |
+| `lidar_app/ucs.py` | SCU (repère utilisateur), coupes et plans de travail dans le SCU |
+| `lidar_app/navcube.py` | cube de navigation cliquable |
 | `demo_data.py` | générateur de nuage synthétique |
 | `tests/test_core.py` | tests |
 

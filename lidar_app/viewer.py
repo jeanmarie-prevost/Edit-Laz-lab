@@ -8,7 +8,10 @@ Utilisation autonome :
     python -m lidar_app.viewer nuage.laz [--facades] [--screenshot vue.png]
 
 Clavier : z/Z tranche horizontale (descendre/monter), x/X et y/Y coupes
-verticales, c nuage complet, f façades on/off.
+verticales, c nuage complet, f façades on/off, h vue Accueil.
+
+Les coupes sont faites dans le SCU courant (``scene.set_ucs``). Un cube de
+navigation cliquable est affiché en haut à droite (``enable_navcube``).
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ import numpy as np
 
 from .core import (Entity, Facade, PointCloud, facade_rect_xyz,
                    horizontal_slice, vertical_slice)
+from .ucs import UCS, ucs_slice
 
 FACADE_COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
                  "#42d4f4", "#f032e6", "#bfef45", "#469990", "#9a6324"]
@@ -50,6 +54,13 @@ class LidarScene:
         self._offset = np.zeros(3)
         self._first_render = True
         self._shown = 0
+        self.ucs = UCS.world()
+        self.show_ucs_icon = True
+        self.navcube = None
+        self.pick_markers: list[np.ndarray] = []  # points cliqués (SCG)
+        self._ucs_icon = None
+        self._pick = None  # (nb restant, rappel, points)
+        self._pick_tag = None
 
     # -- données ------------------------------------------------------------
     def set_cloud(self, cloud: PointCloud) -> None:
@@ -59,12 +70,124 @@ class LidarScene:
         # Affichage en coordonnées locales : évite la perte de précision float32
         # de VTK avec des coordonnées projetées (Lambert, UTM...).
         self._offset = np.floor(lo)
+        self.ucs = UCS.world()
+        self.pick_markers = []
+        self._reset_positions()
+        self.mode = "full"
+        self._first_render = True
+        if self.navcube is not None:
+            self.navcube.set_ucs(self.ucs)
+        self.refresh()
+
+    def local_bounds(self, max_points: int = 1_000_000):
+        """Emprise du nuage dans le SCU courant (sur un échantillon)."""
+        xyz = self.cloud.xyz
+        if self.ucs.is_world:
+            return self.cloud.bounds
+        sample = xyz[:: max(1, len(xyz) // max_points)]
+        loc = self.ucs.to_local(sample)
+        return loc.min(axis=0), loc.max(axis=0)
+
+    def _reset_positions(self) -> None:
+        lo, hi = self.local_bounds()
         mid = (lo + hi) / 2
         self.position = {"z": float(lo[2] + 1.5), "x": float(mid[0]),
                          "y": float(mid[1])}
-        self.mode = "full"
-        self._first_render = True
+
+    # -- SCU ----------------------------------------------------------------
+    def set_ucs(self, ucs: UCS, keep_view: bool = False) -> None:
+        """Change de SCU : les coupes sont recentrées dans le nouveau repère
+        et la vue passe en plan du SCU (sauf ``keep_view``)."""
+        self.ucs = ucs
+        if self.cloud is not None:
+            self._reset_positions()
+        if self.navcube is not None:
+            self.navcube.set_ucs(ucs)
         self.refresh()
+        if not keep_view and self.cloud is not None:
+            self.set_view((0, 0, 1))
+
+    def set_view(self, region) -> None:
+        """Vue standard relative au SCU (voir ``navcube.STANDARD_VIEWS``)."""
+        from .navcube import set_camera_view
+
+        set_camera_view(self.plotter.renderer, region, self.ucs)
+        self.plotter.camera_set = True
+        self.plotter.render()
+
+    def enable_navcube(self):
+        """Ajoute le cube de navigation (une seule fois)."""
+        if self.navcube is None:
+            from .navcube import NavCube
+
+            self.navcube = NavCube(self.plotter, ucs=self.ucs)
+        return self.navcube
+
+    def local_point(self, xyz) -> np.ndarray:
+        """Coordonnées SCU d'un point SCG."""
+        return self.ucs.to_local(xyz)[0]
+
+    # -- saisie de points dans la vue 3D ---------------------------------------
+    def start_point_pick(self, count: int, callback, prompt=None) -> bool:
+        """Les ``count`` prochains clics gauches dans la vue 3D saisissent le
+        point du nuage le plus proche. ``prompt(k)`` est appelé avant chaque
+        point, ``callback(points)`` à la fin (points SCG, tableau count×3).
+        Renvoie False si la vue n'a pas d'interacteur (rendu hors écran)."""
+        import vtk
+
+        self.cancel_point_pick()
+        iren = getattr(getattr(self.plotter, "iren", None), "interactor", None)
+        if iren is None:
+            return False
+        picker = vtk.vtkPointPicker()
+        picker.SetTolerance(0.01)
+        self._pick = {"count": count, "callback": callback, "prompt": prompt,
+                      "points": [], "picker": picker}
+        self.pick_markers = []
+
+        def press(obj, _evt):
+            st = self._pick
+            if st is None:
+                return
+            x, y = obj.GetEventPosition()
+            if self.navcube is not None and \
+                    self.navcube.region_at(x, y) is not None:
+                return  # clic sur le cube : navigation normale
+            obj.GetCommand(self._pick_tag).SetAbortFlag(1)
+            if not st["picker"].Pick(x, y, 0, self.plotter.renderer):
+                return
+            if st["picker"].GetPointId() < 0:
+                return
+            p = np.array(st["picker"].GetPickPosition()) + self._offset
+            st["points"].append(p)
+            self.pick_markers.append(p)
+            self.refresh()
+            if len(st["points"]) >= st["count"]:
+                pts = np.array(st["points"])
+                self.cancel_point_pick(keep_markers=True)
+                st["callback"](pts)
+            elif st["prompt"]:
+                st["prompt"](len(st["points"]))
+
+        self._pick_tag = iren.AddObserver("LeftButtonPressEvent", press, 20.0)
+        if prompt:
+            prompt(0)
+        return True
+
+    @property
+    def picking(self) -> bool:
+        return self._pick is not None
+
+    def cancel_point_pick(self, keep_markers: bool = False) -> None:
+        iren = getattr(getattr(self.plotter, "iren", None), "interactor", None)
+        if self._pick_tag is not None and iren is not None:
+            iren.RemoveObserver(self._pick_tag)
+        self._pick_tag = None
+        self._pick = None
+        if not keep_markers and self.pick_markers:
+            self.pick_markers = []
+            if self.cloud is not None:
+                self.refresh()
 
     def set_facades(self, facades: list[Facade]) -> None:
         self.facades = facades
@@ -99,6 +222,9 @@ class LidarScene:
 
     def visible_mask(self) -> np.ndarray:
         xyz = self.cloud.xyz
+        if self.mode != "full" and not self.ucs.is_world:
+            return ucs_slice(xyz, self.ucs, self.mode, self.position[self.mode],
+                             self.thickness)
         if self.mode == "z":
             return horizontal_slice(xyz, self.position["z"], self.thickness)
         if self.mode in ("x", "y"):
@@ -134,6 +260,8 @@ class LidarScene:
             txt += f" (1 sur {self.cloud.step})"
         if self.mode != "full" or shown < n:
             txt += f", {_fmt(shown)} affichés"
+        if not self.ucs.is_world:
+            cut += f" — SCU : {self.ucs.name}"
         return f"{txt} — {cut}"
 
     # -- rendu --------------------------------------------------------------
@@ -176,16 +304,65 @@ class LidarScene:
             line = pv.PolyData(pts, lines=[len(ids)] + ids)
             p.add_mesh(line, color=ENTITY_COLORS.get(e.kind, "white"),
                        line_width=3)
+        if self.pick_markers:
+            m = np.array(self.pick_markers) - self._offset
+            p.add_points(m.astype(np.float32), color="#ffd400", point_size=14,
+                         render_points_as_spheres=True, reset_camera=False,
+                         pickable=False)
+        if self.show_ucs_icon:
+            self._add_ucs_icon()
         p.add_text(self.status_text(), position="upper_left", font_size=9,
                    color="white" if self._dark_bg() else "black",
                    name="status")
         if self._first_render:
+            from .navcube import HOME_VIEW, set_camera_view
+
             p.reset_camera()
-            p.view_isometric()
+            set_camera_view(p.renderer, HOME_VIEW, self.ucs)
+            # Sinon PyVista impose sa vue isométrique au premier affichage.
+            p.camera_set = True
             self._first_render = False
         p.render()
         if self.on_change:
             self.on_change(self)
+
+    def _add_ucs_icon(self) -> None:
+        """Repère d'axes du SCU (X rouge, Y vert, Z bleu) posé à son origine,
+        dimensionné à environ 8 % de l'emprise du nuage."""
+        import vtk
+
+        if self._ucs_icon is None:
+            a = vtk.vtkAxesActor()
+            a.SetShaftTypeToCylinder()
+            a.SetCylinderRadius(0.02)
+            a.SetConeRadius(0.08)
+            for cap in (a.GetXAxisCaptionActor2D(), a.GetYAxisCaptionActor2D(),
+                        a.GetZAxisCaptionActor2D()):
+                cap.GetTextActor().SetTextScaleModeToNone()
+                tp = cap.GetCaptionTextProperty()
+                tp.SetFontSize(16)
+                tp.BoldOn()
+                tp.ItalicOff()
+                tp.ShadowOff()
+                tp.SetColor(1, 1, 1) if self._dark_bg() else tp.SetColor(0, 0, 0)
+            a.PickableOff()
+            self._ucs_icon = a
+        lo, hi = self.cloud.bounds
+        size = max(0.5, 0.08 * float(np.linalg.norm(hi - lo)))
+        a = self._ucs_icon
+        a.SetTotalLength(size, size, size)
+        if self.ucs.is_world:
+            o = lo.copy()  # SCG : icône au coin du nuage, comme en CAO
+        else:
+            o = self.ucs.origin
+        m = np.eye(4)
+        m[:3, :3] = self.ucs.axes.T
+        m[:3, 3] = o - self._offset
+        mat = vtk.vtkMatrix4x4()
+        mat.DeepCopy(m.ravel())
+        a.SetUserMatrix(mat)
+        self.plotter.add_actor(a, name="ucs_icon", reset_camera=False,
+                               pickable=False)
 
     def _dark_bg(self) -> bool:
         try:
@@ -204,6 +381,8 @@ class LidarScene:
         p.add_key_event("Y", lambda: self.move_cut("y", +1))
         p.add_key_event("c", lambda: self.set_cut("full"))
         p.add_key_event("f", self.toggle_facades)
+        from .navcube import HOME_VIEW
+        p.add_key_event("h", lambda: self.set_view(HOME_VIEW))
 
 
 def main(argv=None):
@@ -224,6 +403,7 @@ def main(argv=None):
                              max_points=args.max_points or None)
     plotter = pv.Plotter(off_screen=bool(args.screenshot))
     scene = LidarScene(plotter)
+    scene.enable_navcube()
     scene.set_cloud(cloud)
     if args.facades:
         scene.set_facades(detect_facades(cloud.xyz))
