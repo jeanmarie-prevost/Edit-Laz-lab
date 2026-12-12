@@ -5,8 +5,9 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+                               QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QListWidget,
                                QMainWindow, QMessageBox, QProgressDialog,
                                QPushButton,
@@ -18,11 +19,51 @@ from . import dxf_io
 from .core import (auto_step, detect_facades, facade_entities,
                    load_point_cloud, point_count, read_geojson, save_slice_laz,
                    write_geojson)
-from .digitize import digitize_facade
+from .digitize import digitize_facade, digitize_plane
+from .navcube import HOME_VIEW, STANDARD_VIEWS
+from .ucs import UCS, WorkPlane
 from .viewer import LidarScene
 
-CUT_MODES = [("Nuage complet", "full"), ("Horizontale (Z)", "z"),
-             ("Verticale X = const", "x"), ("Verticale Y = const", "y")]
+CUT_MODES = [("Nuage complet", "full"), ("Horizontale (Z SCU)", "z"),
+             ("Verticale X SCU = const", "x"), ("Verticale Y SCU = const", "y")]
+PICK_PROMPTS = ["SCU 3 points : cliquez l'origine dans la vue 3D (Échap : annuler)",
+                "SCU 3 points : cliquez un point sur l'axe X positif",
+                "SCU 3 points : cliquez un point du plan XY, côté Y positif"]
+
+
+class UcsDialog(QDialog):
+    """Saisie numérique d'un SCU : origine + rotation autour de Z."""
+
+    def __init__(self, ucs: UCS, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("SCU : origine et rotation")
+        form = QFormLayout(self)
+        self.sp = []
+        for k, axis in enumerate("XYZ"):
+            sp = QDoubleSpinBox()
+            sp.setRange(-1e8, 1e8)
+            sp.setDecimals(3)
+            sp.setSuffix(" m")
+            sp.setValue(float(ucs.origin[k]))
+            form.addRow(f"Origine {axis}", sp)
+            self.sp.append(sp)
+        import math
+        self.sp_rot = QDoubleSpinBox()
+        self.sp_rot.setRange(-360, 360)
+        self.sp_rot.setDecimals(3)
+        self.sp_rot.setSuffix(" °")
+        self.sp_rot.setValue(math.degrees(math.atan2(ucs.x[1], ucs.x[0])))
+        self.sp_rot.setToolTip("Rotation autour de Z, sens trigonométrique, "
+                               "0 = axe X vers l'Est")
+        form.addRow("Rotation Z", self.sp_rot)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def ucs(self) -> UCS:
+        o = [sp.value() for sp in self.sp]
+        return UCS.from_rotation(o, self.sp_rot.value())
 
 
 class _Busy:
@@ -46,6 +87,9 @@ class MainWindow(QMainWindow):
         self.plotter.set_background("#1e1e28")
         self.scene = LidarScene(self.plotter)
         self.scene.on_change = self._sync_from_scene
+        cube = self.scene.enable_navcube()
+        cube.on_hover = lambda name: self.statusBar().showMessage(
+            f"Vue : {name}" if name else self.scene.status_text())
         self.digitized = []  # entités digitalisées / importées
         self._syncing = False
 
@@ -139,6 +183,44 @@ class MainWindow(QMainWindow):
         lay.addWidget(g)
         self.grp_cut = g
 
+        g = QGroupBox("SCU (système de coordonnées utilisateur)")
+        v = QVBoxLayout(g)
+        self.lb_ucs = QLabel("SCG (général)")
+        self.lb_ucs.setWordWrap(True)
+        v.addWidget(self.lb_ucs)
+        row = QHBoxLayout()
+        b = QPushButton("SCG")
+        b.setToolTip("Revenir au système de coordonnées général")
+        b.clicked.connect(self.ucs_world)
+        row.addWidget(b)
+        b = QPushButton("3 points…")
+        b.setToolTip("Cliquer dans la vue 3D : origine, point sur X, point "
+                     "dans le plan XY")
+        b.clicked.connect(self.ucs_3_points)
+        row.addWidget(b)
+        b = QPushButton("Origine / rotation…")
+        b.clicked.connect(self.ucs_numeric)
+        row.addWidget(b)
+        v.addLayout(row)
+        row = QHBoxLayout()
+        b = QPushButton("Sur la façade (plan)")
+        b.setToolTip("X le long de la façade sélectionnée, Z vertical : les "
+                     "coupes X/Y deviennent parallèles et perpendiculaires au mur")
+        b.clicked.connect(lambda: self.ucs_facade(vertical=False))
+        row.addWidget(b)
+        b = QPushButton("Sur la façade (élévation)")
+        b.setToolTip("Plan XY = plan de la façade sélectionnée, Z vers "
+                     "l'extérieur : la coupe Z découpe le mur en profondeur")
+        b.clicked.connect(lambda: self.ucs_facade(vertical=True))
+        row.addWidget(b)
+        v.addLayout(row)
+        self.ck_ucs_icon = QCheckBox("Afficher l'icône SCU")
+        self.ck_ucs_icon.setChecked(True)
+        self.ck_ucs_icon.toggled.connect(self._on_ucs_icon)
+        v.addWidget(self.ck_ucs_icon)
+        lay.addWidget(g)
+        self.grp_ucs = g
+
         g = QGroupBox("Façades (RANSAC)")
         form = QFormLayout(g)
         self.sp_dist = QDoubleSpinBox()
@@ -178,11 +260,21 @@ class MainWindow(QMainWindow):
         b = QPushButton("Digitaliser la façade sélectionnée…")
         b.clicked.connect(self.digitize_selected)
         v.addWidget(b)
+        b = QPushButton("Digitaliser sur la coupe courante (SCU)…")
+        b.setToolTip("Coupe Z : vue en plan du SCU ; coupes X/Y : élévations. "
+                     "Nuage complet : plan XY du SCU (Z = 0).")
+        b.clicked.connect(self.digitize_cut)
+        v.addWidget(b)
         self.lb_ent = QLabel("0 entité digitalisée")
         v.addWidget(self.lb_ent)
         self.ck_rect = QCheckBox("Inclure les contours de façades à l'export")
         self.ck_rect.setChecked(True)
         v.addWidget(self.ck_rect)
+        self.ck_export_ucs = QCheckBox("Coordonnées exportées dans le SCU courant")
+        self.ck_export_ucs.setToolTip(
+            "Décoché : coordonnées réelles (SCG) ; le SCU est alors enregistré "
+            "comme SCU nommé dans le DXF.")
+        v.addWidget(self.ck_export_ucs)
         row = QHBoxLayout()
         b = QPushButton("Exporter DXF / GeoJSON…")
         b.clicked.connect(self.export_vectors)
@@ -199,9 +291,13 @@ class MainWindow(QMainWindow):
 
         help_ = QLabel("<b>Clavier (vue 3D)</b><br>z / Z : tranche horizontale "
                        "−/+<br>x / X, y / Y : coupes verticales −/+<br>"
-                       "c : nuage complet · f : façades on/off<br>"
+                       "c : nuage complet · f : façades on/off · "
+                       "h : vue Accueil<br>"
                        "Souris : gauche = rotation, molette = zoom, "
-                       "Maj+gauche = déplacement")
+                       "Maj+gauche = déplacement<br>"
+                       "<b>Cube de navigation</b> (en haut à droite) : clic sur "
+                       "une face, une arête ou un coin pour changer de vue. "
+                       "Les vues et les coupes suivent le SCU.")
         help_.setWordWrap(True)
         lay.addWidget(help_)
         lay.addStretch(1)
@@ -238,6 +334,27 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda _=False, fn=fn: self._key(fn))
             mv.addAction(a)
         self._key_actions = mv.actions()
+        a = QAction("Vue Accueil (ISO Sud-Ouest)", self, shortcut="H")
+        a.triggered.connect(lambda: self._key(lambda: self.scene.set_view(HOME_VIEW)))
+        mv.addAction(a)
+        a = QAction("Annuler la saisie de points", self, shortcut="Escape")
+        a.triggered.connect(self._cancel_pick)
+        mv.addAction(a)
+        mv.addSeparator()
+        sub = mv.addMenu("Vues standard (SCU)")
+        for name, region in STANDARD_VIEWS.items():
+            a = QAction(name, self)
+            a.triggered.connect(lambda _=False, r=region: self._key(
+                lambda: self.scene.set_view(r)))
+            sub.addAction(a)
+        a = QAction("Projection parallèle", self, checkable=True)
+        a.toggled.connect(self._on_parallel)
+        mv.addAction(a)
+        self.act_parallel = a
+        a = QAction("Cube de navigation", self, checkable=True, checked=True)
+        a.toggled.connect(self._on_navcube)
+        mv.addAction(a)
+        self.act_navcube = a
 
     def _key(self, fn):
         # Les touches ne doivent pas agir pendant la saisie dans un champ.
@@ -247,7 +364,7 @@ class MainWindow(QMainWindow):
             fn()
 
     def _set_enabled(self, on: bool):
-        for g in (self.grp_cut, self.grp_fac, self.grp_dig):
+        for g in (self.grp_cut, self.grp_ucs, self.grp_fac, self.grp_dig):
             g.setEnabled(on)
 
     # ----------------------------------------------------------- fichiers
@@ -339,7 +456,10 @@ class MainWindow(QMainWindow):
             if scene.mode != "full":
                 self.sp_pos.setValue(scene.position[scene.mode])
             self.sp_thick.setValue(scene.thickness)
-            self.statusBar().showMessage(scene.status_text())
+            self.lb_ucs.setText("SCG (général)" if scene.ucs.is_world
+                                else scene.ucs.describe())
+            if not scene.picking:
+                self.statusBar().showMessage(scene.status_text())
         finally:
             self._syncing = False
 
@@ -354,6 +474,78 @@ class MainWindow(QMainWindow):
         with _Busy():
             save_slice_laz(self.scene.cloud, mask, path)
         self.statusBar().showMessage(f"{mask.sum()} points écrits dans {path}")
+
+    # ---------------------------------------------------------------- SCU
+    def _apply_ucs(self, ucs: UCS):
+        self.scene.cancel_point_pick()
+        self.scene.set_ucs(ucs)
+        self.statusBar().showMessage(f"SCU courant : {ucs.describe()}")
+
+    def ucs_world(self):
+        if self.scene.cloud is not None:
+            self._apply_ucs(UCS.world())
+
+    def ucs_numeric(self):
+        if self.scene.cloud is None:
+            return
+        cur = self.scene.ucs
+        if cur.is_world:  # proposer une origine lisible : coin du nuage
+            cur = UCS(self.scene.cloud.bounds[0].round(3))
+        dlg = UcsDialog(cur, self)
+        if dlg.exec():
+            self._apply_ucs(dlg.ucs())
+
+    def ucs_facade(self, vertical: bool):
+        row = self.lst_fac.currentRow()
+        if row < 0 or row >= len(self.scene.facades):
+            QMessageBox.information(self, "SCU",
+                                    "Détectez puis sélectionnez une façade.")
+            return
+        self._apply_ucs(UCS.from_facade(self.scene.facades[row], vertical))
+        if vertical:  # vue de face sur le mur
+            self.scene.set_view((0, 0, 1))
+
+    def ucs_3_points(self):
+        if self.scene.cloud is None:
+            return
+
+        def prompt(k):
+            self.statusBar().showMessage(PICK_PROMPTS[k])
+
+        def done(pts):
+            try:
+                ucs = UCS.from_3_points(*pts)
+            except ValueError:
+                self.scene.cancel_point_pick()
+                QMessageBox.warning(self, "SCU 3 points",
+                                    "Points alignés : SCU impossible.")
+                return
+            self.scene.pick_markers = []
+            self._apply_ucs(ucs)
+
+        if not self.scene.start_point_pick(3, done, prompt):
+            QMessageBox.information(self, "SCU", "Saisie impossible ici.")
+        self.plotter.interactor.setFocus()
+
+    def _cancel_pick(self):
+        if self.scene.picking:
+            self.scene.cancel_point_pick()
+            self.statusBar().showMessage("Saisie annulée")
+
+    def _on_ucs_icon(self, on: bool):
+        self.scene.show_ucs_icon = on
+        if self.scene.cloud is not None:
+            self.scene.refresh()
+
+    def _on_parallel(self, on: bool):
+        cam = self.plotter.renderer.GetActiveCamera()
+        cam.SetParallelProjection(on)
+        self.plotter.renderer.ResetCamera()
+        self.plotter.render()
+
+    def _on_navcube(self, on: bool):
+        self.scene.navcube.set_visible(on)
+        self.plotter.render()
 
     # ------------------------------------------------------------ façades
     def run_detection(self):
@@ -393,6 +585,27 @@ class MainWindow(QMainWindow):
             self.scene.set_entities(self.digitized)
         self._update_entity_label()
 
+    def digitize_cut(self):
+        sc = self.scene
+        if sc.cloud is None:
+            return
+        pos = sc.position.get(sc.mode, 0.0)
+        plane = WorkPlane.from_ucs_cut(sc.ucs, sc.mode, pos)
+        if sc.mode == "full":
+            idx = sc.display_indices()  # nuage complet : déjà décimé
+            pts = sc.cloud.xyz[idx]
+        else:
+            pts = sc.cloud.xyz[sc.visible_mask()]
+        if not len(pts):
+            QMessageBox.information(self, "Digitalisation",
+                                    "Aucun point dans la coupe courante.")
+            return
+        ents = digitize_plane(plane, pts, self)
+        if ents:
+            self.digitized.extend(ents)
+            sc.set_entities(self.digitized)
+        self._update_entity_label()
+
     def clear_entities(self):
         self.digitized = []
         self.scene.set_entities([])
@@ -417,15 +630,22 @@ class MainWindow(QMainWindow):
             "DXF R2010 (*.dxf);;GeoJSON (*.geojson *.json)")
         if not path:
             return
+        ucs = self.scene.ucs
+        in_ucs = self.ck_export_ucs.isChecked() and not ucs.is_world
+        if in_ucs:
+            ents = [e.__class__(e.kind, ucs.to_local(e.points), e.layer,
+                                dict(e.properties)) for e in ents]
         try:
             if path.lower().endswith((".geojson", ".json")) or "GeoJSON" in flt:
                 if not path.lower().endswith((".geojson", ".json")):
                     path += ".geojson"
-                write_geojson(path, ents, self.scene.cloud.crs_wkt)
+                # En SCU, les coordonnées ne sont plus dans le CRS du nuage.
+                write_geojson(path, ents,
+                              None if in_ucs else self.scene.cloud.crs_wkt)
             else:
                 if not path.lower().endswith(".dxf"):
                     path += ".dxf"
-                dxf_io.write_dxf(path, ents)
+                dxf_io.write_dxf(path, ents, None if in_ucs else ucs)
         except Exception as exc:
             QMessageBox.critical(self, "Erreur d'export", str(exc))
             return
@@ -452,5 +672,8 @@ class MainWindow(QMainWindow):
         self._update_entity_label()
 
     def closeEvent(self, ev):
+        self.scene.cancel_point_pick()
+        if self.scene.navcube is not None:
+            self.scene.navcube.close()
         self.plotter.close()
         super().closeEvent(ev)

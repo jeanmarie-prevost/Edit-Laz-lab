@@ -24,6 +24,7 @@ from lidar_app.core import (Entity, auto_step, detect_facades, point_count, faca
                             project_to_facade, read_geojson, save_slice_laz,
                             uv_to_xyz, vertical_slice, write_geojson)
 from lidar_app.digitize import DigitizerCore  # noqa: E402
+from lidar_app.ucs import UCS, WorkPlane, ucs_slice  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="lidar_test_"))
 _CACHE: dict = {}
@@ -242,6 +243,98 @@ def test_entity_defaults():
     assert Entity("polygon", [[0, 0, 0]]).closed
 
 
+# -------------------------------------------------------------------- SCU
+def test_ucs_conversions():
+    u = UCS.from_3_points([10, 20, 5], [12, 22, 5], [9, 21, 5])
+    assert np.allclose(u.axes @ u.axes.T, np.eye(3))            # orthonormé
+    assert np.isclose(np.linalg.det(u.axes), 1)                 # direct
+    assert np.allclose(u.z, [0, 0, 1])
+    pts = np.random.default_rng(0).normal(size=(50, 3)) * 10
+    assert np.allclose(u.to_world(u.to_local(pts)), pts)
+    assert np.allclose(u.to_local([12, 22, 5])[0], [np.sqrt(8), 0, 0])
+    for k, a in enumerate("xyz"):
+        assert np.allclose(u.local_coord(pts, a), u.to_local(pts)[:, k])
+    r = UCS.from_rotation([1, 2, 3], 90)
+    assert np.allclose(r.to_local([1, 3, 3])[0], [1, 0, 0])
+    assert np.allclose(r.matrix() @ [1, 0, 0, 1], [1, 3, 3, 1])
+    assert UCS.world().is_world and not r.is_world
+    try:
+        UCS.from_3_points([0, 0, 0], [1, 0, 0], [2, 0, 0])
+        raise AssertionError("points alignés acceptés")
+    except ValueError:
+        pass
+
+
+def test_ucs_facade_and_slice():
+    f = facades()[0]
+    c = sample_cloud()
+    u = UCS.from_facade(f)
+    assert np.allclose(u.z, [0, 0, 1]) and np.allclose(u.x[:2], f.u_dir[:2])
+    # Les points de la façade sont à Y_SCU ≈ 0 (le plan du mur).
+    y = u.local_coord(c.xyz[f.indices], "y")
+    assert np.abs(y).max() < 0.2, np.abs(y).max()
+    m = ucs_slice(c.xyz, u, "y", 0.0, 0.3)
+    assert m[f.indices].mean() > 0.95
+    v = UCS.from_facade(f, vertical=True)
+    assert np.allclose(v.y, [0, 0, 1])
+    assert np.abs(v.local_coord(c.xyz[f.indices], "z")).max() < 0.2
+    # SCG : identique aux coupes historiques.
+    w = UCS.world()
+    assert (ucs_slice(c.xyz, w, "z", 3.0, 0.5)
+            == horizontal_slice(c.xyz, 3.0, 0.5)).all()
+
+
+def test_workplane_and_digitizer_on_cut():
+    u = UCS.from_rotation([100, 200, 0], 30)
+    for mode, pos in (("z", 2.0), ("x", 1.5), ("y", -3.0), ("full", 0)):
+        wp = WorkPlane.from_ucs_cut(u, mode, pos)
+        uv = np.array([[0, 0], [4, 0], [4, 2]])
+        xyz = wp.to_xyz(uv)
+        assert np.allclose(wp.project(xyz), uv)
+        k = {"z": 2, "x": 0, "y": 1, "full": 2}[mode]
+        assert np.allclose(u.to_local(xyz)[:, k], pos if mode != "full" else 0)
+    # Élévation vue de l'avant : X vers la droite, Z vers le haut.
+    wp = WorkPlane.from_ucs_cut(u, "y", 0)
+    assert np.allclose(wp.e2, [0, 0, 1]) and np.allclose(wp.e1, u.x)
+    d = DigitizerCore(wp)
+    for p in ((0, 0), (1, 0), (1, 1)):
+        d.add_vertex(*p)
+    assert d.finish()
+    e = d.entities()[0]
+    assert e.properties["coupe"] == "y"
+    assert np.allclose(u.to_local(e.points)[:, 1], 0)
+    # Façade : même résultat qu'avec l'ancienne conversion uv_to_xyz.
+    f = facades()[0]
+    uv = np.array([[1.0, 2.0], [3.5, 4.0]])
+    assert np.allclose(WorkPlane.from_facade(f).to_xyz(uv), uv_to_xyz(f, uv))
+
+
+def test_dxf_named_ucs():
+    import ezdxf
+    u = UCS.from_rotation([10, 20, 0], 45, name="Façade 1")
+    out = TMP / "scu.dxf"
+    dxf_io.write_dxf(out, _sample_entities(), ucs=u)
+    assert dxf_io.audit_dxf(out) == 0
+    doc = ezdxf.readfile(str(out))
+    entry = doc.ucs.get(dxf_io.dxf_ucs_name(u.name))
+    assert np.allclose(entry.dxf.origin, [10, 20, 0])
+    assert np.allclose(entry.dxf.xaxis, u.x)
+
+
+def test_navcube_views():
+    from lidar_app.navcube import REGIONS, region_name, view_vectors
+    assert len(REGIONS) == 26
+    d, up = view_vectors((0, 0, 1))
+    assert np.allclose(d, [0, 0, 1]) and np.allclose(up, [0, 1, 0])
+    d, up = view_vectors((0, -1, 0))
+    assert np.allclose(d, [0, -1, 0]) and np.allclose(up, [0, 0, 1])
+    u = UCS.from_rotation([0, 0, 0], 90)
+    d, _ = view_vectors((1, 0, 0), u)        # Droite du SCU = +Y du SCG
+    assert np.allclose(d, [0, 1, 0])
+    assert region_name((0, 0, 1)) == "Dessus"
+    assert region_name((1, -1, 0)) == "Avant / Droite"
+
+
 # ----------------------------------------------------- rendu (optionnel)
 _PROBE = """
 import pyvista as pv
@@ -294,6 +387,36 @@ def test_scene_offscreen():
     pl.close()
 
 
+def test_navcube_offscreen():
+    from lidar_app.navcube import REGIONS
+    from lidar_app.viewer import LidarScene
+    pl = _offscreen_plotter()
+    scene = LidarScene(pl)
+    cube = scene.enable_navcube()
+    scene.set_cloud(sample_cloud())
+    pl.render()
+    w, h = pl.window_size
+    # Le centre du cube (coin haut droit) est cliquable.
+    x0, y0, x1, y1 = cube.renderer.GetViewport()
+    cx, cy = int((x0 + x1) / 2 * w), int((y0 + y1) / 2 * h)
+    region = cube.region_at(cx, cy)
+    assert region in REGIONS, region
+    cube.apply_view((0, 0, 1))                 # clic sur « HAUT »
+    cam = pl.renderer.GetActiveCamera()
+    assert np.allclose(cam.GetDirectionOfProjection(), [0, 0, -1], atol=1e-6)
+    pl.render()
+    assert cube.region_at(cx, cy) == (0, 0, 1)
+    # SCU tourné de 90° : la vue de droite regarde vers −Y du SCG.
+    scene.set_ucs(UCS.from_rotation(sample_cloud().bounds[0], 90))
+    scene.set_view((1, 0, 0))
+    assert np.allclose(cam.GetDirectionOfProjection(), [0, -1, 0], atol=1e-6)
+    scene.move_cut("z", +1)
+    assert 0 < scene.visible_mask().sum() < len(sample_cloud())
+    img = pl.screenshot(str(TMP / "navcube.png"), return_img=True)
+    assert img.std() > 0
+    pl.close()
+
+
 def test_main_window_offscreen():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     _offscreen_plotter().close()
@@ -313,6 +436,10 @@ def test_main_window_offscreen():
     win.digitized = _sample_entities()[4:]
     win.scene.set_entities(win.digitized)
     assert len(win._export_list()) == 6
+    win.ucs_facade(vertical=False)
+    assert not win.scene.ucs.is_world and "Façade" in win.lb_ucs.text()
+    win.ucs_world()
+    assert win.scene.ucs.is_world
     win.close()
     app.processEvents()
 

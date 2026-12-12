@@ -1,6 +1,7 @@
 """Écriture / relecture DXF (R2010) des entités vectorielles en polylignes 3D."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -17,15 +18,31 @@ _KIND_BY_LAYER = {LAYER_FACADES: "facade", LAYER_LINES: "line",
                   LAYER_POLYGONS: "polygon"}
 
 
-def write_dxf(path: str | Path, entities: list[Entity]) -> None:
+def dxf_ucs_name(name: str) -> str:
+    """Nom de SCU valide pour la table DXF (caractères sûrs uniquement)."""
+    safe = re.sub(r"[^A-Za-z0-9_\-]+", "_", name).strip("_")
+    return f"LIDAR_{safe or 'SCU'}"[:255]
+
+
+def write_dxf(path: str | Path, entities: list[Entity], ucs=None) -> None:
     """Écrit les entités en DXF R2010 : POLYLINE 3D (sommets VERTEX en X/Y/Z
-    réels), fermées pour les polygones et les façades."""
+    réels), fermées pour les polygones et les façades.
+
+    Si ``ucs`` (``ucs.UCS``) est donné et n'est pas le SCG, il est enregistré
+    comme SCU nommé dans la table du DXF : on peut le rappeler dans AutoCAD
+    (commande SCU, option Nommé ; ou GESTSCU). Les coordonnées restent en SCG.
+    """
     import ezdxf
 
     doc = ezdxf.new("R2010")
     doc.units = ezdxf.units.M
     for name, color in LAYERS.items():
         doc.layers.add(name, color=color)
+    if ucs is not None and not ucs.is_world:
+        doc.ucs.add(dxf_ucs_name(ucs.name), dxfattribs={
+            "origin": tuple(map(float, ucs.origin)),
+            "xaxis": tuple(map(float, ucs.x)),
+            "yaxis": tuple(map(float, ucs.y))})
     msp = doc.modelspace()
     for e in entities:
         if e.layer not in doc.layers:

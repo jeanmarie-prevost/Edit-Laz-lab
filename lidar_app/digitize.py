@@ -1,4 +1,5 @@
-"""Digitalisation vectorielle 2D sur une façade (vue en élévation u/v).
+"""Digitalisation vectorielle 2D sur un plan : élévation d'une façade (u/v)
+ou plan de la coupe courante dans le SCU.
 
 - clic gauche : ajouter un sommet
 - clic droit ou Entrée : terminer l'entité en cours
@@ -7,20 +8,27 @@
 - Échap : abandonner l'entité en cours
 
 Les entités sont converties en coordonnées 3D réelles (X, Y, Z) via le repère
-de la façade.
+du plan de travail (``ucs.WorkPlane``).
 """
 from __future__ import annotations
 
 import numpy as np
 
-from .core import Entity, Facade, project_to_facade, uv_to_xyz
+from .core import Entity, Facade
+from .ucs import WorkPlane
+
+
+def _as_plane(frame) -> WorkPlane:
+    return frame if isinstance(frame, WorkPlane) else WorkPlane.from_facade(frame)
 
 
 class DigitizerCore:
-    """Logique de digitalisation, indépendante de l'interface (testable)."""
+    """Logique de digitalisation, indépendante de l'interface (testable).
 
-    def __init__(self, facade: Facade):
-        self.facade = facade
+    ``frame`` est une ``Facade`` ou un ``WorkPlane``."""
+
+    def __init__(self, frame: Facade | WorkPlane):
+        self.plane = _as_plane(frame)
         self.mode = "polygon"  # ou 'line'
         self.current: list[tuple[float, float]] = []
         self.done: list[tuple[str, np.ndarray]] = []  # (kind, uv)
@@ -57,8 +65,8 @@ class DigitizerCore:
     def entities(self) -> list[Entity]:
         out = []
         for kind, uv in self.done:
-            out.append(Entity(kind, uv_to_xyz(self.facade, uv),
-                              properties={"facade_id": self.facade.id}))
+            out.append(Entity(kind, self.plane.to_xyz(uv),
+                              properties=dict(self.plane.properties)))
         return out
 
 
@@ -72,17 +80,16 @@ def _dialog_class():
                                    QLabel, QRadioButton, QVBoxLayout)
 
     class DigitizeDialog(QDialog):
-        def __init__(self, facade: Facade, xyz: np.ndarray, parent=None,
+        def __init__(self, plane: WorkPlane, pts: np.ndarray, parent=None,
                      max_points: int = 300_000):
             super().__init__(parent)
-            self.setWindowTitle(f"Digitalisation — {facade.label()}")
+            self.setWindowTitle(f"Digitalisation — {plane.title}")
             self.resize(1100, 750)
-            self.core = DigitizerCore(facade)
+            self.core = DigitizerCore(plane)
 
-            pts = xyz[facade.indices]
             if len(pts) > max_points:
                 pts = pts[:: int(np.ceil(len(pts) / max_points))]
-            self.uv = project_to_facade(pts, facade)
+            self.uv = plane.project(pts)
 
             fig = Figure(figsize=(10, 6))
             self.canvas = FigureCanvasQTAgg(fig)
@@ -165,8 +172,8 @@ def _dialog_class():
                 c = np.array(self.core.current)
                 ax.plot(c[:, 0], c[:, 1], "o--", color="orange", lw=1.5, ms=4)
             ax.set_aspect("equal")
-            ax.set_xlabel("u (m, le long de la façade)")
-            ax.set_ylabel("Z (m)")
+            ax.set_xlabel(self.core.plane.labels[0])
+            ax.set_ylabel(self.core.plane.labels[1])
             if not full:
                 ax.set_xlim(xlim)
                 ax.set_ylim(ylim)
@@ -184,7 +191,15 @@ def _dialog_class():
 def digitize_facade(facade: Facade, xyz: np.ndarray, parent=None) -> list[Entity]:
     """Ouvre la fenêtre de digitalisation (modale) et renvoie les entités 3D
     digitalisées, ou une liste vide si l'utilisateur annule."""
-    dlg = _dialog_class()(facade, xyz, parent)
+    plane = WorkPlane.from_facade(facade)
+    plane.title = facade.label()
+    return digitize_plane(plane, xyz[facade.indices], parent)
+
+
+def digitize_plane(plane: WorkPlane, pts: np.ndarray, parent=None) -> list[Entity]:
+    """Digitalisation sur un plan quelconque (par ex. la coupe courante dans
+    le SCU) à partir des points ``pts`` (SCG) projetés sur ce plan."""
+    dlg = _dialog_class()(plane, pts, parent)
     if dlg.exec():
         return dlg.entities()
     return []
