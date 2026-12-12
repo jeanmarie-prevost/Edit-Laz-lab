@@ -260,12 +260,18 @@ def world_file_lines(extent, res: float) -> list[str]:
 def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
                  dmin: float, dmax: float, cmap: str = "jet_r",
                  stat: str = "front", background=None,
-                 max_pixels: int = 600_000_000):
+                 max_pixels: int = 600_000_000, point_px: int = 1):
     """Orthoimage « points » : chaque point colore le pixel où il tombe
     (pixel de ``res`` m), sans interpolation ni remplissage, comme un
     rendu de nuage vu de face. Quand plusieurs points tombent dans le même
     pixel, le plus en avant (``stat='front'``) ou le plus en retrait
     (``'back'``) l'emporte.
+
+    ``point_px`` > 1 : chaque point couvre un carré de ``point_px`` pixels
+    de côté, comme la taille de point d'une visionneuse, pour remplir les
+    vides entre points. Le pixel central d'un point garde la priorité sur
+    les bords de ses voisins : chaque pixel prend la couleur du point le
+    plus proche (pas d'élargissement des contours au-delà d'un demi-point).
 
     ``background=None`` (défaut) : image RGBA, pixels sans point
     transparents. Sinon couleur RGB du fond, par ex. (255, 255, 255).
@@ -289,8 +295,8 @@ def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
         raise ValueError(
             f"Image trop grande ({nx} × {ny} pixels) : augmentez la taille "
             "du pixel ou zoomez sur une partie de la façade.")
-    ix = ((uv[:, 0] - u0) / res).astype(np.int64)
-    iy = ((v1 - uv[:, 1]) / res).astype(np.int64)  # ligne 0 en haut
+    ix = ((uv[:, 0] - u0) / res).astype(np.int32)
+    iy = ((v1 - uv[:, 1]) / res).astype(np.int32)  # ligne 0 en haut
     np.clip(ix, 0, nx - 1, out=ix)
     np.clip(iy, 0, ny - 1, out=iy)
     nb = 4 if background is None else 3
@@ -307,8 +313,114 @@ def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
     else:
         img = np.empty((ny * nx, 3), dtype=np.uint8)
         img[:] = background
-    img[(iy * nx + ix)[order]] = lut[k[order]]  # la dernière écriture gagne
+    ix, iy, col = ix[order], iy[order], lut[k[order]]
+    del order, k
+    n = max(1, int(point_px))
+    offs = [(dy, dx) for dy in range(-(n // 2), n - n // 2)
+            for dx in range(-(n // 2), n - n // 2)]
+    # Des bords vers le centre : le centre d'un point est écrit en dernier.
+    offs.sort(key=lambda o: -(o[0] ** 2 + o[1] ** 2))
+    for dy, dx in offs:
+        if dy == 0 and dx == 0:
+            flat = iy.astype(np.int64) * nx + ix
+        else:
+            yy = iy + dy
+            xx = ix + dx
+            ok = (yy >= 0) & (yy < ny) & (xx >= 0) & (xx < nx)
+            flat = yy[ok].astype(np.int64) * nx + xx[ok]
+            img[flat] = col[ok]
+            continue
+        img[flat] = col  # la dernière écriture gagne (le plus en avant)
     return img.reshape(ny, nx, nb), (u0, u0 + nx * res, v1 - ny * res, v1)
+
+
+def splat_filled(uv: np.ndarray, depth: np.ndarray, res: float,
+                 dmin: float, dmax: float, cmap: str = "jet_r",
+                 stat: str = "front", background=None,
+                 point_px: int | None = None, max_direct_px: int = 9,
+                 max_pixels: int = 600_000_000):
+    """Orthoimage « comme l'aperçu » : points agrandis pour qu'il ne reste
+    pas de trous entre eux, à la taille de pixel ``res``.
+
+    ``point_px`` : taille des points en pixels (``None`` = automatique, deux
+    fois l'espacement des points). Si le nuage est très peu dense par
+    rapport au pixel (points de plus de ``max_direct_px`` pixels), le fond
+    est rendu à un pixel plus gros puis agrandi, et les points sont
+    redessinés par-dessus à la taille fine : l'image reste à ``res`` sans
+    trous, avec le détail réel du nuage. Renvoie ``(image, extent, px)``."""
+    res = float(res)
+    px = int(point_px) if point_px else auto_point_px(uv, res)
+    kw = dict(dmin=dmin, dmax=dmax, cmap=cmap, stat=stat,
+              background=background, max_pixels=max_pixels)
+    if px <= max_direct_px:
+        img, ext = splat_points(uv, depth, res, point_px=px, **kw)
+        return img, ext, px
+    k = int(np.ceil(px / max_direct_px))
+    fine, ext = splat_points(uv, depth, res, point_px=3, **kw)
+    coarse, _ = splat_points(uv, depth, res * k,
+                             point_px=int(np.ceil(px / k)), **kw)
+    ny, nx = fine.shape[:2]
+    # Même origine (coin haut gauche) : chaque pixel grossier couvre k × k
+    # pixels fins.
+    up = np.repeat(np.repeat(coarse, k, axis=0), k, axis=1)[:ny, :nx]
+    if up.shape[:2] != (ny, nx):  # bord : compléter par le fond
+        pad = np.zeros((ny, nx, fine.shape[2]), np.uint8)
+        if background is not None:
+            pad[:] = background
+        pad[:up.shape[0], :up.shape[1]] = up
+        up = pad
+    if fine.shape[2] == 4:
+        has = fine[..., 3] > 0
+    else:
+        has = (fine != np.asarray(background, np.uint8)).any(axis=2)
+    up[has] = fine[has]
+    return up, ext, px
+
+
+def point_spacing(uv: np.ndarray) -> float:
+    """Espacement moyen des points (m) mesuré sur la seule surface occupée
+    (cellules contenant au moins un point), et non sur l'emprise totale :
+    le ciel, les vitrages vides ou les marges ne faussent pas l'estimation.
+    La taille des cellules (environ 4 espacements) est affinée en deux
+    itérations à partir de l'estimation sur l'emprise."""
+    uv = np.asarray(uv, dtype=np.float64)
+    if len(uv) < 10:
+        return 0.05
+    lo = uv.min(axis=0)
+    span = np.maximum(np.ptp(uv, axis=0), 1e-6)
+    spacing = float(np.sqrt(span[0] * span[1] / len(uv)))
+    for _ in range(2):
+        cell = 4 * spacing
+        c = np.floor((uv - lo) / cell).astype(np.int64)
+        nx = int(c[:, 0].max()) + 1
+        occupied = np.unique(c[:, 1] * nx + c[:, 0]).size
+        spacing = float(np.sqrt(occupied * cell * cell / len(uv)))
+    return spacing
+
+
+def auto_point_px(uv: np.ndarray, res: float) -> int:
+    """Taille de point (pixels) qui remplit les vides entre points à la
+    taille de pixel ``res`` : deux fois l'espacement des points en pixels
+    (points répartis au hasard : moins de 2 % de pixels vides), au moins 1.
+    ``splat_filled`` gère les grandes tailles (nuage peu dense)."""
+    return int(max(1, np.ceil(2.5 * point_spacing(uv) / float(res) - 1e-9)))
+
+
+def write_legend(path, dmin: float, dmax: float, cmap: str = "jet_r",
+                 label: str = "profondeur (m) : − retrait / + saillie",
+                 dpi: int = 300) -> str:
+    """Barre de couleurs seule (PNG), pour accompagner une orthoimage."""
+    from matplotlib.colors import Normalize
+    from matplotlib.figure import Figure
+    from matplotlib.cm import ScalarMappable
+
+    fig = Figure(figsize=(1.6, 5.0), layout="constrained")
+    ax = fig.add_subplot(111)
+    sm = ScalarMappable(Normalize(dmin, dmax), cmap)
+    cb = fig.colorbar(sm, cax=ax)
+    cb.set_label(label)
+    fig.savefig(str(path), dpi=dpi, transparent=True)
+    return str(path)
 
 
 def write_orthoimage(path, rgba: np.ndarray, extent, res: float,

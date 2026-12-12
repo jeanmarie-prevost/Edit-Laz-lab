@@ -12,6 +12,8 @@ du plan de travail (``ucs.WorkPlane``).
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from .core import Entity, Facade
@@ -105,8 +107,9 @@ PALETTES = [
     ("Niveaux de gris : retrait sombre", "gray"),
 ]
 DEPTH_CMAP = PALETTES[0][1]
-ORTHO_MODES = [("Points : 1 pixel par point, sans remplissage", "points"),
-               ("Carte remplie (mode d'affichage actuel)", "raster")]
+ORTHO_MODES = [("Comme l'aperçu : points agrandis, sans trous", "filled"),
+               ("Points bruts : 1 pixel par point", "points"),
+               ("Carte remplie (mode d'affichage, ombrage)", "raster")]
 
 
 def default_depth_range(depth: np.ndarray) -> tuple[float, float]:
@@ -349,10 +352,26 @@ def _dialog_class():
             for label, key in ORTHO_MODES:
                 self.cb_ortho.addItem(label, key)
             self.cb_ortho.setToolTip(
-                "Points : rendu du nuage vu de face, chaque point colore son "
-                "pixel (pixels blancs entre les points si le nuage est moins "
-                "dense que le pixel). Carte remplie : relief interpolé.")
+                "Comme l'aperçu : même palette et même échelle que la vue, "
+                "chaque point agrandi pour boucher les vides entre points. "
+                "Points bruts : 1 pixel par point (blanc entre les points si "
+                "le nuage est moins dense que le pixel). Carte remplie : "
+                "carte de relief interpolée, avec l'ombrage s'il est choisi.")
             f.addRow("Rendu orthoimage", self.cb_ortho)
+            self.sp_ptpx = QSpinBox()
+            self.sp_ptpx.setRange(0, 25)
+            self.sp_ptpx.setValue(0)
+            self.sp_ptpx.setSpecialValueText("auto")
+            self.sp_ptpx.setSuffix(" px")
+            self.sp_ptpx.setToolTip(
+                "Taille d'un point dans l'orthoimage « comme l'aperçu ». "
+                "Auto : deux fois l'espacement des points, en pixels. "
+                "Augmenter s'il reste des trous, diminuer pour des bords "
+                "plus nets.")
+            f.addRow("Taille des points", self.sp_ptpx)
+            self.ck_legend = QCheckBox("Exporter aussi la légende des couleurs")
+            self.ck_legend.setChecked(True)
+            f.addRow(self.ck_legend)
             self.ck_transp = QCheckBox("Fond transparent (sinon blanc)")
             self.ck_transp.setChecked(True)
             self.ck_transp.setToolTip("Pixels sans point transparents dans "
@@ -460,17 +479,25 @@ def _dialog_class():
         def orthoimage(self, res: float | None = None,
                        mode: str | None = None):
             """Orthoimage de la façade (image, étendue, pixel). ``mode`` :
-            ``'points'`` (un pixel par point) ou ``'raster'`` (carte remplie
-            selon le mode d'affichage) ; par défaut, le choix du panneau."""
+            ``'filled'`` (comme l'aperçu : points agrandis), ``'points'``
+            (un pixel par point) ou ``'raster'`` (carte remplie selon le mode
+            d'affichage) ; par défaut, le choix du panneau."""
             res = float(res or self.sp_ortho_res.value())
             m = self._clip_mask(self.depth_all)
-            if (mode or self.cb_ortho.currentData()) == "points":
+            mode = mode or self.cb_ortho.currentData()
+            if mode in ("points", "filled"):
                 stat = "back" if self.cb_stat.currentData() == "back" else "front"
-                rgb, ext = relief.splat_points(
-                    self.uv_all[m], self.depth_all[m], res,
-                    self.sp_dmin.value(), self.sp_dmax.value(), self._cmap(),
-                    stat, None if self.ck_transp.isChecked()
-                    else (255, 255, 255))
+                uv = self.uv_all[m]
+                bg = None if self.ck_transp.isChecked() else (255, 255, 255)
+                args = (uv, self.depth_all[m], res, self.sp_dmin.value(),
+                        self.sp_dmax.value(), self._cmap(), stat, bg)
+                if mode == "filled":
+                    rgb, ext, px = relief.splat_filled(
+                        *args, point_px=self.sp_ptpx.value() or None)
+                else:
+                    rgb, ext = relief.splat_points(*args)
+                    px = 1
+                self._last_point_px = px
                 return rgb, ext, res
             # Pixel plus fin que le nuage : les pixels sans point prennent la
             # valeur de la carte au pas de la densité (pas de criblage).
@@ -509,6 +536,12 @@ def _dialog_class():
                 rgba, ext, res = self.orthoimage()
                 files = relief.write_orthoimage(path, rgba, ext, res)
                 h, w = rgba.shape[:2]
+                del rgba
+                if self.ck_legend.isChecked():
+                    files.append(relief.write_legend(
+                        str(Path(files[0]).with_suffix("")) + "_legende.png",
+                        self.sp_dmin.value(), self.sp_dmax.value(),
+                        self._cmap()))
             except (ValueError, MemoryError) as exc:
                 QApplication.restoreOverrideCursor()
                 QMessageBox.warning(self, "Orthoimage", str(exc))

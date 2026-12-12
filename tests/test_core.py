@@ -621,6 +621,16 @@ def test_orthoimage_png_and_world_file():
                             0.001, -0.3, 0.02, background=(255, 255, 255))
     assert white.shape == (6, 11, 3) and tuple(white[0, 0]) == (255, 255, 255)
     assert rgb[-1, 0, 2] > 150 and rgb[-1, 0, 0] == 0  # mur (front) : bleu
+    from lidar_app.relief import auto_point_px, point_spacing
+    rng = np.random.default_rng(0)
+    pts_r = rng.uniform(0, 1, (40_000, 2))  # espacement 5 mm
+    assert abs(point_spacing(pts_r) - 0.005) < 0.0005
+    assert auto_point_px(pts_r, 0.001) in (12, 13)
+    big, _ = splat_points(pts_r, np.zeros(len(pts_r)), 0.001, -0.3, 0.02,
+                          point_px=10)
+    assert (big[..., 3] == 0).mean() < 0.03
+    one, _ = splat_points(pts_r, np.zeros(len(pts_r)), 0.001, -0.3, 0.02)
+    assert (one[..., 3] == 0).mean() > 0.9
     rgb, _ = splat_points(np.array([[0, 0], [0.0005, 0.0002]]),
                           np.array([0.0, -0.28]), 0.001, -0.3, 0.02,
                           stat="back")
@@ -699,6 +709,21 @@ def test_relief_dialog_hd_exports():
     dlg.ck_transp.setChecked(False)
     rgb, _, _ = dlg.orthoimage(0.002, "points")
     assert rgb.shape[2] == 3 and (rgb == 255).all(axis=2).any()
+    # « Comme l'aperçu » : points agrandis automatiquement, mur sans trous.
+    dlg.ck_transp.setChecked(True)
+    full, ext2, _ = dlg.orthoimage(0.005, "filled")
+    assert dlg._last_point_px > 1
+    wall = full[int((ext2[3] - 3.0) / 0.005), :, 3]  # ligne Z = 3 m (mur plein)
+    inside = wall[int(1.5 / 0.005):-int(1.5 / 0.005)]
+    assert (inside > 0).mean() > 0.97, (inside > 0).mean()
+    dlg.sp_ptpx.setValue(1)
+    sparse, _, _ = dlg.orthoimage(0.005, "filled")
+    assert (sparse[..., 3] > 0).mean() < (full[..., 3] > 0).mean()
+    files2 = dlg.export_ortho(TMP / "apercu.tif", 0.01)
+    assert len(files2) == 2  # export direct : pas de légende
+    from lidar_app.relief import write_legend
+    leg = write_legend(TMP / "legende.png", -0.3, 0.2)
+    assert Image.open(leg).size[1] > 1000
     tfw = [float(x) for x in Path(files[1]).read_text().split()]
     assert tfw[0] == 0.001 and tfw[3] == -0.001
     dlg.close()
