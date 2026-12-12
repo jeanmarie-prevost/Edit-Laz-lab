@@ -486,7 +486,7 @@ def test_relief_band_keeps_recessed_glazing():
     pts, dd = facade_band(f, xyz, 0.3, 0.5)
     assert len(pts) == len(idx) and np.allclose(dd, d)
     lo, hi = default_depth_range(d)
-    assert lo == -hi and 0.15 < hi < 0.5
+    assert -0.5 <= lo <= -0.15 and 0.02 <= hi <= 0.1, (lo, hi)
 
 
 def test_relief_grid_and_depth_at():
@@ -612,6 +612,16 @@ def test_orthoimage_png_and_world_file():
     assert rgba.shape == (2, 3, 4) and rgba.dtype == np.uint8
     assert rgba[1, 2, 3] == 0 and rgba[0, 0, 3] == 255  # vide : transparent
     assert rgba[1, 0, 2] > rgba[1, 0, 0]  # retrait (bas gauche) : bleu
+    from lidar_app.relief import splat_points
+    rgb, e = splat_points(np.array([[0, 0], [0.0005, 0.0002], [0.01, 0.005]]),
+                          np.array([0.0, -0.2, 0.0]), 0.001, -0.3, 0.02)
+    assert rgb.shape == (6, 11, 3) and np.allclose(e, (0, 0.011, -0.001, 0.005))
+    assert tuple(rgb[0, 0]) == (255, 255, 255)  # pas de point : blanc
+    assert rgb[-1, 0, 2] > 150 and rgb[-1, 0, 0] == 0  # mur (front) : bleu
+    rgb, _ = splat_points(np.array([[0, 0], [0.0005, 0.0002]]),
+                          np.array([0.0, -0.28]), 0.001, -0.3, 0.02,
+                          stat="back")
+    assert rgb[-1, 0, 0] > 100  # le plus en retrait : rouge
     gray = relief_rgba(grid, -0.3, 0.3, shade=np.full(grid.shape, 0.5),
                        color=False)
     assert np.all(gray[0, 0, :3] == 128)
@@ -655,15 +665,34 @@ def test_relief_dialog_hd_exports():
     assert np.allclose(dlg.ax.get_xlim(), (-4.6, -1.4))
     for i in (2, 3, 4):  # relief, relief + ombrage, ombrage seul
         dlg.cb_display.setCurrentIndex(i)
-        rgba, ext, res = dlg.orthoimage(0.01)
+        rgba, ext, res = dlg.orthoimage(0.01, "raster")
         assert res == 0.01
         assert rgba.shape[1] == round((ext[1] - ext[0]) / 0.01)
         assert rgba.shape[1] > 2000  # façade de 20 m (+ marges) à 1 cm
-    files = dlg.export_ortho(TMP / "facade.png", 0.02)
+    files = dlg.export_ortho(TMP / "facade.png", 0.02, "raster")
     img = mpimg.imread(files[0])
     assert img.shape[1] == round((ext[1] - ext[0]) / 0.02)
     # Trous comblés automatiquement quand le pixel est plus fin que le nuage.
     assert (img[..., 3] > 0).mean() > 0.6
+    # Rendu « points » à 1 mm, TIFF à l'échelle 1:1 (25,4 DPI) + .tfw.
+    from PIL import Image
+    dlg.ax.set_xlim(-4.6, -1.4)
+    files = dlg.export_ortho(TMP / "facade_pts.tif", 0.001, "points")
+    assert files[1].endswith(".tfw")
+    im = Image.open(files[0])
+    assert im.mode == "RGB" and abs(im.info["dpi"][0] - 25.4) < 0.01
+    u_span = np.ptp(plane.project(pts)[:, 0])
+    assert abs(im.size[0] - u_span / 0.001) <= 2
+    a = np.asarray(im)
+    # Nuage de démo peu dense : beaucoup de blanc entre les points, et des
+    # pixels bleus (mur, palette arc-en-ciel) et chauds (vitrages en retrait).
+    white = (a == 255).all(axis=2)
+    assert 0.5 < white.mean() < 1.0
+    px = a[~white]
+    assert (px[:, 2] > 150).mean() > 0.5
+    assert ((px[:, 0] > 150) & (px[:, 2] < 120)).any()
+    tfw = [float(x) for x in Path(files[1]).read_text().split()]
+    assert tfw[0] == 0.001 and tfw[3] == -0.001
     dlg.close()
     app.processEvents()
 

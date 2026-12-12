@@ -142,13 +142,16 @@ def depth_grid_fine(uv: np.ndarray, depth: np.ndarray, res: float,
     remplies par croissance depuis les points voisins, sur une distance de
     l'ordre de l'espacement des points (``grow_fill``). Le détail fin est
     gardé là où le nuage est dense, les bords restent nets (pas de blocs) et
-    les vrais vides restent vides. ``fill`` ajoute des passes.
+    les vrais vides restent vides. ``fill`` ajoute des passes ; ``fill=0``
+    garde les cellules brutes (aucun remplissage).
 
     Renvoie ``(grid, extent)`` comme ``depth_grid``."""
     grid, ext = depth_grid(uv, depth, res, stat)
     res = (ext[1] - ext[0]) / grid.shape[1]
     k = int(np.ceil(base_res / res - 1e-9))
-    passes = max(1, k) + max(0, int(fill)) - 1
+    if int(fill) <= 0:
+        return grid, ext  # pixels bruts : chaque point tel quel
+    passes = max(1, k) + int(fill) - 1
     if k <= 1:
         return fill_gaps(grid, fill), ext
     return grow_fill(grid, min(passes, 40)), ext
@@ -254,20 +257,77 @@ def world_file_lines(extent, res: float) -> list[str]:
             f"{u0 + res / 2:.10f}", f"{v1 - res / 2:.10f}"]
 
 
+def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
+                 dmin: float, dmax: float, cmap: str = "jet_r",
+                 stat: str = "front", background=(255, 255, 255),
+                 max_pixels: int = 600_000_000):
+    """Orthoimage « points » : chaque point colore le pixel où il tombe
+    (pixel de ``res`` m), sans interpolation ni remplissage, comme un
+    rendu de nuage vu de face. Quand plusieurs points tombent dans le même
+    pixel, le plus en avant (``stat='front'``) ou le plus en retrait
+    (``'back'``) l'emporte. Les pixels sans point gardent ``background``.
+
+    Travaille directement en octets (RGB uint8) : une façade de 8 × 8 m à
+    1 mm (64 millions de pixels) tient en 200 Mo.
+    Renvoie ``(rgb, extent)``, ligne 0 = haut de l'image."""
+    from matplotlib import colormaps
+
+    uv = np.asarray(uv, dtype=np.float64)
+    d = np.asarray(depth, dtype=np.float32)
+    res = float(res)
+    if len(uv) == 0:
+        return np.full((1, 1, 3), background, np.uint8), (0, res, 0, res)
+    u0, v0 = uv.min(axis=0)
+    u1, v1 = uv.max(axis=0)
+    nx = int(np.floor((u1 - u0) / res)) + 1
+    ny = int(np.floor((v1 - v0) / res)) + 1
+    if nx * ny > max_pixels:
+        raise ValueError(
+            f"Image trop grande ({nx} × {ny} pixels) : augmentez la taille "
+            "du pixel ou zoomez sur une partie de la façade.")
+    ix = ((uv[:, 0] - u0) / res).astype(np.int64)
+    iy = ((v1 - uv[:, 1]) / res).astype(np.int64)  # ligne 0 en haut
+    np.clip(ix, 0, nx - 1, out=ix)
+    np.clip(iy, 0, ny - 1, out=iy)
+    lut = (colormaps[cmap](np.linspace(0, 1, 256))[:, :3] * 255).round()
+    lut = lut.astype(np.uint8)
+    if dmax <= dmin:
+        dmax = dmin + 0.01
+    k = np.clip((d - dmin) / (dmax - dmin) * 255, 0, 255).astype(np.uint8)
+    order = np.argsort(d if stat != "back" else -d, kind="stable")
+    img = np.empty((ny * nx, 3), dtype=np.uint8)
+    img[:] = background
+    img[(iy * nx + ix)[order]] = lut[k[order]]  # la dernière écriture gagne
+    return img.reshape(ny, nx, 3), (u0, u0 + nx * res, v1 - ny * res, v1)
+
+
 def write_orthoimage(path, rgba: np.ndarray, extent, res: float,
-                     dpi: float = 300.0) -> list[str]:
-    """Écrit l'image PNG et son fichier de calage ``.pgw`` (coordonnées du
-    plan de la façade : u en abscisse, Z en ordonnée, en mètres).
-    Renvoie la liste des fichiers écrits."""
+                     dpi: float | None = None) -> list[str]:
+    """Écrit l'image (PNG, ou TIFF si ``path`` finit par .tif/.tiff) et son
+    fichier de calage (.pgw / .tfw) dans les coordonnées du plan de la
+    façade : u en abscisse, Z en ordonnée, en mètres.
+
+    ``dpi`` par défaut = échelle 1:1 (1 pixel de 1 mm → 25,4 DPI) : l'image
+    insérée « à sa taille » dans un logiciel de DAO a ses dimensions réelles
+    en millimètres. Renvoie la liste des fichiers écrits."""
     from pathlib import Path
 
-    import matplotlib.image as mpimg
+    from PIL import Image
 
     path = Path(path)
-    if path.suffix.lower() != ".png":
-        path = path.with_suffix(".png")
-    mpimg.imsave(str(path), rgba, dpi=dpi)
-    pgw = path.with_suffix(".pgw")
-    pgw.write_text("\n".join(world_file_lines(extent, res)) + "\n",
-                   encoding="ascii")
-    return [str(path), str(pgw)]
+    ext = path.suffix.lower()
+    if ext not in (".png", ".tif", ".tiff"):
+        path, ext = path.with_suffix(".png"), ".png"
+    if dpi is None:
+        dpi = 0.0254 / float(res)
+    Image.MAX_IMAGE_PIXELS = None
+    img = Image.fromarray(np.ascontiguousarray(rgba))
+    if ext == ".png":
+        img.save(str(path), dpi=(dpi, dpi), compress_level=6)
+        world = path.with_suffix(".pgw")
+    else:
+        img.save(str(path), dpi=(dpi, dpi), compression="tiff_lzw")
+        world = path.with_suffix(".tfw")
+    world.write_text("\n".join(world_file_lines(extent, res)) + "\n",
+                     encoding="ascii")
+    return [str(path), str(world)]

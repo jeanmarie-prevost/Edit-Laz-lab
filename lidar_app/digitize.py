@@ -95,18 +95,31 @@ DEPTH_MODES = [("Sur le plan (0)", "plane"), ("Profondeur fixe", "fixed"),
                ("Auto : le plus en retrait", "back")]
 RASTER_STATS = [("Surface avant (max)", "front"), ("Moyenne", "mean"),
                 ("Fond (min)", "back")]
-DEPTH_CMAP = "RdYlBu_r"  # bleu = retrait, jaune = plan, rouge = saillie
+# Palettes : (libellé, nom matplotlib). Les valeurs basses de l'échelle
+# (retrait) prennent le début de la palette.
+PALETTES = [
+    ("Arc-en-ciel : mur bleu, retrait vers le rouge", "jet_r"),
+    ("Bleu / jaune / rouge : retrait bleu, saillie rouge", "RdYlBu_r"),
+    ("Turbo : mur rouge, retrait vers le bleu", "turbo"),
+    ("Viridis", "viridis"),
+    ("Niveaux de gris : retrait sombre", "gray"),
+]
+DEPTH_CMAP = PALETTES[0][1]
+ORTHO_MODES = [("Points : 1 pixel par point, sans remplissage", "points"),
+               ("Carte remplie (mode d'affichage actuel)", "raster")]
 
 
 def default_depth_range(depth: np.ndarray) -> tuple[float, float]:
-    """Échelle de couleurs par défaut : percentiles 2–98 des profondeurs,
-    symétrique autour du plan et arrondie au centimètre."""
+    """Échelle de couleurs par défaut, arrondie au centimètre : du retrait
+    le plus marqué (percentile 2) jusqu'à un peu devant le nu du mur
+    (percentile 98, au moins +2 cm). Avec la palette arc-en-ciel, le mur est
+    bleu et les retraits passent au cyan, vert, jaune puis rouge."""
     if depth is None or not len(depth):
-        return -0.3, 0.3
+        return -0.3, 0.02
     lo, hi = np.percentile(depth, [2, 98])
-    a = max(abs(lo), abs(hi), 0.05)
-    a = float(np.ceil(a * 100) / 100)
-    return -a, a
+    lo = float(np.floor(min(lo, -0.05) * 100) / 100)
+    hi = float(np.ceil(max(hi, 0.02) * 100) / 100)
+    return lo, hi
 
 
 def auto_resolution(uv: np.ndarray) -> float:
@@ -246,6 +259,10 @@ def _dialog_class():
                 self.cb_display.addItem(label, key)
             self.cb_display.setCurrentIndex(2)  # carte de relief
             f.addRow("Mode", self.cb_display)
+            self.cb_cmap = QComboBox()
+            for label, key in PALETTES:
+                self.cb_cmap.addItem(label, key)
+            f.addRow("Palette", self.cb_cmap)
             self.sp_dmin = dspin(-10, 10, lo, 0.01)
             self.sp_dmax = dspin(-10, 10, hi, 0.01)
             self.sp_dmin.setToolTip("Profondeur affichée en bleu foncé "
@@ -274,6 +291,8 @@ def _dialog_class():
                                     "ce qu'on voit de l'extérieur.")
             f.addRow("Valeur par cellule", self.cb_stat)
             self.sp_fill = dspin(0, 5, 1, 1, 0, " passe(s)")
+            self.sp_fill.setToolTip("0 = pixels bruts, sans remplissage "
+                                    "(chaque point visible tel quel)")
             f.addRow("Combler les trous", self.sp_fill)
             self.sp_exag = dspin(1, 100, 3, 1, 0, " ×")
             self.sp_exag.setToolTip("Exagération du relief pour l'ombrage : "
@@ -326,15 +345,21 @@ def _dialog_class():
                                       "points). Plus = plus fin, plus lent.")
             self.sp_maxpts.valueChanged.connect(self._on_maxpts)
             f.addRow("Points affichés max.", self.sp_maxpts)
-            self.sp_ortho_res = dspin(0.001, 0.5,
-                                      min(0.005, fine_resolution(self.uv_all)),
-                                      0.001, 3)
+            self.cb_ortho = QComboBox()
+            for label, key in ORTHO_MODES:
+                self.cb_ortho.addItem(label, key)
+            self.cb_ortho.setToolTip(
+                "Points : rendu du nuage vu de face, chaque point colore son "
+                "pixel (pixels blancs entre les points si le nuage est moins "
+                "dense que le pixel). Carte remplie : relief interpolé.")
+            f.addRow("Rendu orthoimage", self.cb_ortho)
+            self.sp_ortho_res = dspin(0.0005, 0.5, 0.001, 0.0005, 4)
             self.sp_ortho_res.setToolTip(
-                "Taille d'un pixel de l'orthoimage. 0,005 m = 200 pixels par "
-                "mètre. Plus petit que l'espacement des points = trous "
+                "Taille d'un pixel de l'orthoimage. 0,001 m = 1 mm = 1000 "
+                "pixels par mètre (image à l'échelle 1:1 à 25,4 DPI). Plus petit que l'espacement des points = trous "
                 "(compensés par « Combler les trous »).")
             f.addRow("Pixel orthoimage", self.sp_ortho_res)
-            b = QPushButton("Exporter l'orthoimage PNG + calage…")
+            b = QPushButton("Exporter l'orthoimage TIFF / PNG + calage…")
             b.setToolTip("Image de la façade entière, 1 pixel = la taille "
                          "choisie, avec fichier .pgw : à caler en fond dans "
                          "AutoCAD ou QGIS pour digitaliser finement.")
@@ -353,7 +378,7 @@ def _dialog_class():
                         self.sp_fill, self.sp_exag, self.sp_az, self.sp_pz,
                         self.sp_pt):
                 wdg.valueChanged.connect(lambda *_: self._draw())
-            for wdg in (self.cb_display, self.cb_stat):
+            for wdg in (self.cb_display, self.cb_stat, self.cb_cmap):
                 wdg.currentIndexChanged.connect(lambda *_: self._draw())
             self.ck_clip.toggled.connect(lambda *_: self._draw())
             self.ck_prof.toggled.connect(lambda *_: self._draw())
@@ -427,11 +452,20 @@ def _dialog_class():
                 self, "Image HD", f"Enregistré : {path}\n"
                 f"{width} × {int(width * h / w)} pixels à {dpi} DPI")
 
-        def orthoimage(self, res: float | None = None):
-            """Orthoimage de la façade (RGBA, étendue) selon le mode
-            d'affichage, l'échelle et les réglages d'ombrage actuels."""
+        def orthoimage(self, res: float | None = None,
+                       mode: str | None = None):
+            """Orthoimage de la façade (image, étendue, pixel). ``mode`` :
+            ``'points'`` (un pixel par point) ou ``'raster'`` (carte remplie
+            selon le mode d'affichage) ; par défaut, le choix du panneau."""
             res = float(res or self.sp_ortho_res.value())
             m = self._clip_mask(self.depth_all)
+            if (mode or self.cb_ortho.currentData()) == "points":
+                stat = "back" if self.cb_stat.currentData() == "back" else "front"
+                rgb, ext = relief.splat_points(
+                    self.uv_all[m], self.depth_all[m], res,
+                    self.sp_dmin.value(), self.sp_dmax.value(), self._cmap(),
+                    stat)
+                return rgb, ext, res
             # Pixel plus fin que le nuage : les pixels sans point prennent la
             # valeur de la carte au pas de la densité (pas de criblage).
             grid, ext = relief.depth_grid_fine(
@@ -440,35 +474,46 @@ def _dialog_class():
                 int(self.sp_fill.value()))
             res = (ext[1] - ext[0]) / grid.shape[1]  # garde-fou mémoire
             mode = self._mode()
+            if mode not in ("raster", "shade", "shade_only"):
+                mode = "raster"
             shade = None
             if mode in ("shade", "shade_only"):
                 shade = relief.hillshade(grid, res, self.sp_az.value(), 45.0,
                                          self.sp_exag.value())
             rgba = relief.relief_rgba(grid, self.sp_dmin.value(),
-                                      self.sp_dmax.value(), DEPTH_CMAP, shade,
+                                      self.sp_dmax.value(), self._cmap(), shade,
                                       color=mode != "shade_only")
             return rgba, ext, res
 
-        def export_ortho(self, path, res: float | None = None) -> list[str]:
-            rgba, ext, res = self.orthoimage(res)
+        def export_ortho(self, path, res: float | None = None,
+                         mode: str | None = None) -> list[str]:
+            rgba, ext, res = self.orthoimage(res, mode)
             return relief.write_orthoimage(path, rgba, ext, res)
 
         def export_ortho_dialog(self):
-            path, _ = QFileDialog.getSaveFileName(
-                self, "Exporter l'orthoimage", "facade_relief.png",
-                "PNG + calage (*.png)")
+            path, filt = QFileDialog.getSaveFileName(
+                self, "Exporter l'orthoimage", "facade_relief.tif",
+                "TIFF + calage (*.tif);;PNG + calage (*.png)")
             if not path:
                 return
+            if not path.lower().endswith((".tif", ".tiff", ".png")):
+                path += ".png" if "PNG" in filt else ".tif"
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 rgba, ext, res = self.orthoimage()
                 files = relief.write_orthoimage(path, rgba, ext, res)
                 h, w = rgba.shape[:2]
+            except (ValueError, MemoryError) as exc:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.warning(self, "Orthoimage", str(exc))
+                return
             finally:
                 QApplication.restoreOverrideCursor()
+            dpi = 0.0254 / res
             QMessageBox.information(
                 self, "Orthoimage",
-                f"{w} × {h} pixels écrits :\n" + "\n".join(files) +
+                f"{w} × {h} pixels, 1 pixel = {res * 1000:g} mm "
+                f"({dpi:.1f} DPI = échelle 1:1) :\n" + "\n".join(files) +
                 "\n\nCoordonnées du calage : u le long de la façade (X) et "
                 "Z (Y), en mètres, comme dans cette fenêtre.")
 
@@ -531,6 +576,9 @@ def _dialog_class():
         def _mode(self):
             return self.cb_display.currentData() if self.has_depth else "gray"
 
+        def _cmap(self):
+            return self.cb_cmap.currentData() if self.has_depth else DEPTH_CMAP
+
         def _norm(self):
             from matplotlib.colors import Normalize
             lo, hi = self.sp_dmin.value(), self.sp_dmax.value()
@@ -573,7 +621,7 @@ def _dialog_class():
                 uv, d = self.uv[m][order], self.depth[m][order]
                 mappable = ax.scatter(uv[:, 0], uv[:, 1],
                                       s=0.5 * self.sp_psize.value(), c=d,
-                                      cmap=DEPTH_CMAP, norm=self._norm(),
+                                      cmap=self._cmap(), norm=self._norm(),
                                       lw=0, rasterized=True)
             else:
                 m = self._clip_mask(self.depth_all)
@@ -601,7 +649,7 @@ def _dialog_class():
                               vmin=0, vmax=1, interpolation="antialiased")
                 if mode != "shade_only":
                     mappable = ax.imshow(
-                        grid, origin="lower", extent=ext, cmap=DEPTH_CMAP,
+                        grid, origin="lower", extent=ext, cmap=self._cmap(),
                         norm=self._norm(), interpolation="antialiased",
                         alpha=0.55 if mode == "shade" else 1.0)
             if mappable is not None:
@@ -641,7 +689,7 @@ def _dialog_class():
                 uv, d = uv[::k], d[::k]
             axp.axhline(0, color="0.6", lw=0.8, ls="--", zorder=0)
             axp.scatter(uv[:, 0], d, s=3.0 * self.sp_psize.value(), c=d,
-                        cmap=DEPTH_CMAP, norm=self._norm(), lw=0.2,
+                        cmap=self._cmap(), norm=self._norm(), lw=0.2,
                         edgecolors="0.3", rasterized=True)
             axp.set_ylabel("profondeur (m)")
             axp.set_xlabel(self.core.plane.labels[0])
