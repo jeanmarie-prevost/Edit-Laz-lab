@@ -71,6 +71,8 @@ python -m lidar_app.viewer sample.laz --facades --screenshot vue.png   # rendu h
    - la barre d'outils permet de zoomer et se déplacer (désactivez l'outil pour reprendre la saisie).
 
    Validez avec **OK** : les entités sont converties en coordonnées réelles X/Y/Z et affichées dans la vue 3D.
+
+   Les points affichés ne sont pas seulement ceux du plan détecté : toute la **bande de relief** autour de la façade est gardée, colorée par profondeur (voir « Relief des façades »).
 5. **Exporter DXF / GeoJSON…** (Ctrl+E) : le format est choisi dans la boîte de dialogue. Les contours des façades peuvent être inclus. **Importer…** relit un DXF ou un GeoJSON.
 
 ### Clavier dans la vue 3D
@@ -152,6 +154,38 @@ Mesuré sur un nuage de 40 millions de points (LAZ de 180 Mo) : ouverture en 4 s
 
 Un plan n'est retenu que si ses points couvrent au moins la moitié de sa hauteur, ce qui élimine les bandes de sol et de toit alignées par hasard dans les nuages denses. Les plans parallèles (écart < 5°) et proches (< 0,10 m) sont fusionnés. L'azimut affiché est celui de la normale tournée vers l'extérieur : 0° = nord (+Y), 90° = est (+X), 180° = sud, −90° = ouest.
 
+## Relief des façades (fenêtres, vitrages, petits bois…)
+
+La détection RANSAC ne garde que les points à moins de la tolérance (5 cm) du plan du mur : c'est voulu, pour trouver le plan proprement. Mais les détails sont devant ou derrière ce plan : tableaux et vitrages en retrait de 15 à 30 cm, petits bois, appuis et corniches en saillie. Pour les voir, la fenêtre de digitalisation reprend dans le **nuage complet** tous les points d'une bande autour du plan et calcule leur **profondeur** : négative = en retrait (vers l'intérieur), positive = en saillie.
+
+Réglages dans le panneau Façades de la fenêtre principale :
+
+| Réglage | Défaut | Rôle |
+|---|---|---|
+| Relief : devant | 0,30 m | points gardés devant le mur (appuis, corniches, volets, balcons : jusqu'à 1,5 m) |
+| Relief : derrière | 0,50 m | points gardés derrière le mur (tableaux, vitrages, petits bois ; augmenter pour un mur épais) |
+
+Réglages dans la fenêtre de digitalisation (panneau de gauche) :
+
+| Réglage | Rôle |
+|---|---|
+| Mode | points gris, points colorés par profondeur, **carte de relief** (raster, par défaut), relief + ombrage, ombrage seul |
+| Échelle retrait / saillie | profondeurs des couleurs extrêmes (bleu = retrait, jaune = nu du mur, rouge = saillie). Resserrer (±0,05 m) pour voir des moulures, élargir pour des balcons |
+| Masquer ce qui sort de l'échelle | isole une couche, par ex. −0,40 à −0,15 m pour ne voir que les vitrages et petits bois |
+| Taille des points | grossit les points en mode points et dans la coupe |
+| Résolution raster | taille des cellules de la carte de relief, calculée d'après la densité du nuage ; plus petite = plus fin mais plus de trous |
+| Valeur par cellule | surface avant (ce qu'on voit de l'extérieur), moyenne, ou fond (le plus en retrait : vitrages derrière les petits bois) |
+| Combler les trous | bouche les cellules vides isolées |
+| Exagération / direction de l'ombrage | l'ombrage révèle des reliefs de quelques centimètres ; exagérer de 3 à 20 × |
+| Coupe horizontale | affiche sous l'élévation une coupe vue de dessus à la hauteur Z choisie (Maj+clic dans l'élévation pour la placer) : on y lit directement la profondeur des tableaux et des vitrages |
+| Profondeur des sommets saisis | sur le plan (0), profondeur fixe (ex. −0,20 m), ou automatique d'après les points autour du clic (médiane, le plus en avant ou le plus en retrait) : les sommets sont placés en 3D à cette profondeur |
+
+Les entités saisies hors du plan portent une propriété `profondeur` (ou `profondeur_min` / `profondeur_max`) dans le GeoJSON. La digitalisation sur une coupe X/Y/Z du SCU colore aussi les points selon leur distance au plan de coupe.
+
+Enfin, un petit plan parallèle à une façade, à moins de 0,6 m d'elle et avec moins d'un quart de ses points (plan des vitrages, garde-corps) n'est plus compté comme une façade à part : il fait partie du relief de la façade principale.
+
+Pour essayer : `python demo_data.py relief.laz --relief` crée un bâtiment avec vitrages en retrait de 20 cm, petits bois et appuis saillants de 5 cm.
+
 ## Tests
 
 Les tests n'ont pas besoin d'écran :
@@ -160,7 +194,7 @@ Les tests n'ont pas besoin d'écran :
 python tests/test_core.py      # ou : python -m pytest tests
 ```
 
-Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON, les conversions SCU et les vues du cube de navigation. Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
+Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON, les conversions SCU, les vues du cube de navigation et le relief des façades (bande de profondeur, carte de relief, saisie à une profondeur). Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
 
 ## Organisation du code
 
@@ -171,7 +205,8 @@ Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage d
 | `lidar_app/dxf_io.py` | écriture / relecture DXF |
 | `lidar_app/viewer.py` | scène 3D PyVista (`LidarScene`) et visionneuse autonome |
 | `lidar_app/main_window.py` | fenêtre principale Qt |
-| `lidar_app/digitize.py` | fenêtre de digitalisation 2D (façade ou coupe dans le SCU) |
+| `lidar_app/digitize.py` | fenêtre de digitalisation 2D (façade ou coupe dans le SCU), réglages de relief |
+| `lidar_app/relief.py` | bande de profondeur autour d'une façade, carte de relief, ombrage, coupe |
 | `lidar_app/ucs.py` | SCU (repère utilisateur), coupes et plans de travail dans le SCU |
 | `lidar_app/navcube.py` | cube de navigation cliquable |
 | `demo_data.py` | générateur de nuage synthétique |

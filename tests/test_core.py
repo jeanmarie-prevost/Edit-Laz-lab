@@ -23,7 +23,10 @@ from lidar_app.core import (Entity, auto_step, detect_facades, point_count, faca
                             facade_rect_xyz, horizontal_slice, load_point_cloud,
                             project_to_facade, read_geojson, save_slice_laz,
                             uv_to_xyz, vertical_slice, write_geojson)
-from lidar_app.digitize import DigitizerCore  # noqa: E402
+from lidar_app.digitize import (DigitizerCore, auto_resolution,  # noqa: E402
+                                default_depth_range, facade_band)
+from lidar_app.relief import (depth_at, depth_grid, facade_band_indices,  # noqa: E402
+                              facade_depth, fill_gaps, hillshade, slice_mask)
 from lidar_app.ucs import UCS, WorkPlane, ucs_slice  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="lidar_test_"))
@@ -441,6 +444,146 @@ def test_main_window_offscreen():
     win.ucs_world()
     assert win.scene.ucs.is_world
     win.close()
+    app.processEvents()
+
+
+# ------------------------------------------------------------- relief
+def relief_cloud():
+    """Bâtiment avec vitrages en retrait de 20 cm, petits bois et appuis."""
+    if "relief" not in _CACHE:
+        xyz, _, _ = demo_data.make_building(relief=True)
+        _CACHE["relief"] = (xyz, detect_facades(xyz))
+    return _CACHE["relief"]
+
+
+def test_relief_detail_planes_not_facades():
+    """Le plan des vitrages en retrait n'est pas pris pour une 5e façade."""
+    xyz, fs = relief_cloud()
+    assert len(fs) == 4, [f.label() for f in fs]
+    # Sans le filtre, le plan des vitrages/petits bois ressort.
+    more = detect_facades(xyz, detail_dist=0)
+    assert len(more) == 5, [f.label() for f in more]
+
+
+def test_relief_band_keeps_recessed_glazing():
+    xyz, fs = relief_cloud()
+    f = [f for f in fs if abs(f.azimuth - 180) < 5][0]  # façade Y = Y0
+    d_inliers = facade_depth(xyz[f.indices], f)
+    assert np.all(np.abs(d_inliers) < 0.05)  # le plan RANSAC seul : rien
+    idx = facade_band_indices(xyz, f, front=0.3, back=0.5)
+    assert set(f.indices.tolist()) <= set(idx.tolist())
+    d = facade_depth(xyz[idx], f)
+    assert d.min() >= -0.5 and d.max() <= 0.3
+    glass = np.abs(d + demo_data.GLASS_DEPTH) < 0.03
+    bars = np.abs(d + demo_data.BAR_DEPTH) < 0.015
+    sills = np.abs(d - demo_data.SILL_PROJ) < 0.02
+    assert glass.sum() > 300 and bars.sum() > 300 and sills.sum() > 100
+    # Petite bande : les vitrages disparaissent.
+    idx2 = facade_band_indices(xyz, f, front=0.05, back=0.05, chunk=50_000)
+    assert np.all(np.abs(facade_depth(xyz[idx2], f)) <= 0.05)
+    pts, dd = facade_band(f, xyz, 0.3, 0.5)
+    assert len(pts) == len(idx) and np.allclose(dd, d)
+    lo, hi = default_depth_range(d)
+    assert lo == -hi and 0.15 < hi < 0.5
+
+
+def test_relief_grid_and_depth_at():
+    xyz, fs = relief_cloud()
+    f = [f for f in fs if abs(f.azimuth - 180) < 5][0]
+    idx = facade_band_indices(xyz, f)
+    pts = xyz[idx]
+    d = facade_depth(pts, f)
+    plane = WorkPlane.from_facade(f)
+    uv = plane.project(pts)
+    # Un point de vitrage, puis le mur plein entre deux niveaux (Z = 3 m).
+    g = uv[np.abs(d + demo_data.GLASS_DEPTH) < 0.01][0]
+    back = depth_at(uv, d, g[0], g[1], radius=0.1, stat="back")
+    assert abs(back + demo_data.GLASS_DEPTH) < 0.03, back
+    wall = depth_at(uv, d, g[0], 3.0, radius=0.2)
+    assert wall is not None and abs(wall) < 0.03, wall
+    assert depth_at(uv, d, 1e6, 0) is None
+    grid, ext = depth_grid(uv, d, res=0.1, stat="front")
+    assert grid.shape == (int(np.ceil((ext[3] - ext[2]) / 0.1)),
+                          int(np.ceil((ext[1] - ext[0]) / 0.1)))
+    assert np.nanmin(grid) < -0.1 and np.nanmax(grid) > 0.03
+    gb, _ = depth_grid(uv, d, res=0.1, stat="back", bounds=ext)
+    gm, _ = depth_grid(uv, d, res=0.1, stat="mean", bounds=ext)
+    ok = ~np.isnan(grid)
+    assert np.all(gb[ok] <= gm[ok] + 1e-9) and np.all(gm[ok] <= grid[ok] + 1e-9)
+    assert 0.01 <= auto_resolution(uv) <= 0.5
+    sh = hillshade(grid, 0.1, exaggeration=5)
+    assert sh.shape == grid.shape and np.nanmax(sh) <= 1 and np.nanmin(sh) >= 0
+
+
+def test_relief_small_helpers():
+    g = np.array([[1.0, 1.0, 1.0], [1.0, np.nan, 1.0], [1.0, 1.0, 1.0]])
+    assert np.allclose(fill_gaps(g), 1.0)
+    big_hole = np.full((7, 7), np.nan)
+    big_hole[0, 0] = 1.0
+    assert np.isnan(fill_gaps(big_hole)[3, 3])  # grand vide : laissé vide
+    uv = np.array([[0.05, 0.05], [0.06, 0.04], [0.95, 0.95]])
+    grid, ext = depth_grid(uv, np.array([-0.2, 0.1, 0.0]), res=0.5,
+                           bounds=(0, 1, 0, 1))
+    assert grid.shape == (2, 2) and grid[0, 0] == 0.1 and np.isnan(grid[0, 1])
+    grid, _ = depth_grid(uv, np.array([-0.2, 0.1, 0.0]), res=0.5,
+                         stat="back", bounds=(0, 1, 0, 1))
+    assert grid[0, 0] == -0.2
+    assert slice_mask(np.array([0.9, 1.0, 1.2]), 1.0, 0.25).tolist() == \
+        [True, True, False]
+
+
+def test_digitizer_depth():
+    """Sommets saisis à une profondeur : décalés perpendiculairement au mur."""
+    xyz, fs = relief_cloud()
+    f = fs[0]
+    d = DigitizerCore(f)
+    for u, v in [(0, 1), (1, 1), (1, 2)]:
+        d.add_vertex(u, v, -0.2)
+    assert d.finish()
+    d.set_mode("line")
+    d.add_vertex(0, 3, 0.05)
+    d.add_vertex(2, 3)
+    assert d.finish()
+    d.undo()
+    assert len(d.current) == 2 and d.current[0][2] == 0.05
+    assert d.finish()
+    poly, line = d.entities()
+    assert np.allclose(facade_depth(poly.points, f), -0.2)
+    assert poly.properties["profondeur"] == -0.2
+    assert np.allclose(WorkPlane.from_facade(f).project(poly.points),
+                       [(0, 1), (1, 1), (1, 2)])
+    assert np.allclose(facade_depth(line.points, f), [0.05, 0])
+    assert line.properties["profondeur_min"] == 0.0
+
+
+def test_relief_dialog_offscreen():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from lidar_app.digitize import DISPLAY_MODES, _dialog_class
+    except Exception as exc:
+        raise Skip(f"Qt indisponible : {exc}")
+    xyz, fs = relief_cloud()
+    f = [f for f in fs if abs(f.azimuth - 180) < 5][0]
+    pts, depth = facade_band(f, xyz)
+    plane = WorkPlane.from_facade(f)
+    dlg = _dialog_class()(plane, pts, depth=depth)
+    for i in range(len(DISPLAY_MODES)):
+        dlg.cb_display.setCurrentIndex(i)
+    dlg.ck_clip.setChecked(True)
+    dlg.ck_prof.setChecked(True)
+    assert dlg.ax_prof is not None
+    uv = plane.project(pts)
+    g = uv[np.abs(depth + demo_data.GLASS_DEPTH) < 0.01][0]
+    dlg.cb_zmode.setCurrentIndex(4)  # le plus en retrait
+    assert abs(dlg.vertex_depth(*g) + demo_data.GLASS_DEPTH) < 0.03
+    dlg.cb_zmode.setCurrentIndex(1)
+    dlg.sp_zfix.setValue(-0.12)
+    assert dlg.vertex_depth(0, 0) == -0.12
+    dlg.cb_zmode.setCurrentIndex(0)
+    assert dlg.vertex_depth(*g) == 0.0
+    dlg.close()
     app.processEvents()
 
 

@@ -281,6 +281,40 @@ def _make_facade(fid: int, xyz: np.ndarray, idx: np.ndarray,
                   float(z_lo), float(z_hi), idx)
 
 
+def _drop_detail_planes(xyz: np.ndarray, groups: list[np.ndarray],
+                        angle_tol_deg: float, detail_dist: float,
+                        detail_ratio: float) -> list[np.ndarray]:
+    """Écarte les petits plans parallèles et proches d'une façade plus grande
+    qui leur fait face (détails de cette façade, voir ``detect_facades``)."""
+    if detail_dist <= 0 or len(groups) < 2:
+        return groups
+    groups = sorted(groups, key=len, reverse=True)
+    fits = [_fit_line_xy(xyz[g]) for g in groups]
+    cos_tol = math.cos(math.radians(angle_tol_deg))
+    keep = []
+    for b, gb in enumerate(groups):
+        cb, nb = fits[b]
+        detail = False
+        for a in keep:
+            ca, na = fits[a]
+            if len(gb) >= detail_ratio * len(groups[a]):
+                continue
+            if abs(float(na @ nb)) < cos_tol:
+                continue
+            if abs(float((cb - ca) @ na)) > detail_dist:
+                continue
+            ua = np.array([-na[1], na[0]])
+            ra = (xyz[groups[a], :2] - ca) @ ua
+            rb = (xyz[gb, :2] - ca) @ ua
+            lo, hi = np.percentile(ra, [1, 99])
+            if np.mean((rb >= lo) & (rb <= hi)) >= 0.8:
+                detail = True
+                break
+        if not detail:
+            keep.append(b)
+    return [groups[k] for k in keep]
+
+
 def detect_facades(
     xyz: np.ndarray,
     dist_thresh: float = 0.05,
@@ -294,6 +328,8 @@ def detect_facades(
     max_points: int | None = 1_000_000,
     min_vertical_coverage: float = 0.5,
     max_failures: int = 10,
+    detail_dist: float = 0.6,
+    detail_ratio: float = 0.25,
 ) -> list[Facade]:
     """Détecte les plans verticaux par RANSAC itératif.
 
@@ -311,6 +347,13 @@ def detect_facades(
     ``min_vertical_coverage`` de sa hauteur (élimine les bandes de sol et de
     toit alignées par hasard dans les nuages denses). La recherche s'arrête
     après ``max_failures`` plans rejetés d'affilée.
+
+    Plans de détail : un petit plan parallèle à une façade plus grande, à
+    moins de ``detail_dist`` m derrière ou devant elle, en face d'elle et avec
+    moins de ``detail_ratio`` fois ses points (vitrages en retrait, petits
+    bois, garde-corps…) n'est pas une façade : il est écarté. Ces points
+    restent visibles dans la bande de relief de la façade
+    (``relief.facade_band_indices``). ``detail_dist=0`` désactive ce filtre.
     """
     rng = np.random.default_rng(seed)
     full = np.asarray(xyz)
@@ -392,6 +435,8 @@ def detect_facades(
             if merged:
                 break
 
+    groups = _drop_detail_planes(xyz, groups, angle_tol_deg, detail_dist,
+                                 detail_ratio)
     facades = [_make_facade(k + 1, xyz, g, center) for k, g in enumerate(groups)]
     if sample_idx is not None:
         for f in facades:

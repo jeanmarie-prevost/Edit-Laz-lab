@@ -248,6 +248,26 @@ class MainWindow(QMainWindow):
         self.lst_fac.currentRowChanged.connect(self._on_facade_selected)
         self.lst_fac.itemDoubleClicked.connect(lambda _: self.digitize_selected())
         form.addRow(self.lst_fac)
+        self.sp_front = QDoubleSpinBox()
+        self.sp_front.setRange(0.0, 5.0)
+        self.sp_front.setDecimals(2)
+        self.sp_front.setSingleStep(0.05)
+        self.sp_front.setValue(0.30)
+        self.sp_front.setSuffix(" m")
+        self.sp_front.setToolTip(
+            "Points gardés DEVANT le plan de la façade pour la digitalisation "
+            "(appuis, corniches, balcons, volets…)")
+        form.addRow("Relief : devant", self.sp_front)
+        self.sp_back = QDoubleSpinBox()
+        self.sp_back.setRange(0.0, 5.0)
+        self.sp_back.setDecimals(2)
+        self.sp_back.setSingleStep(0.05)
+        self.sp_back.setValue(0.50)
+        self.sp_back.setSuffix(" m")
+        self.sp_back.setToolTip(
+            "Points gardés DERRIÈRE le plan (tableaux, vitrages en retrait, "
+            "petits bois). Augmentez pour des murs épais.")
+        form.addRow("Relief : derrière", self.sp_back)
         self.ck_fac = QCheckBox("Afficher les façades (f)")
         self.ck_fac.setChecked(True)
         self.ck_fac.toggled.connect(self._on_show_facades)
@@ -579,7 +599,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Digitalisation",
                                     "Détectez puis sélectionnez une façade.")
             return
-        ents = digitize_facade(self.scene.facades[row], self.scene.cloud.xyz, self)
+        ents = digitize_facade(self.scene.facades[row], self.scene.cloud.xyz,
+                               self, self.sp_front.value(), self.sp_back.value())
         if ents:
             self.digitized.extend(ents)
             self.scene.set_entities(self.digitized)
@@ -600,7 +621,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Digitalisation",
                                     "Aucun point dans la coupe courante.")
             return
-        ents = digitize_plane(plane, pts, self)
+        # Coupe X/Y/Z : profondeur de chaque point par rapport au plan de
+        # coupe (relief visible dans l'épaisseur de la tranche).
+        depth = None if sc.mode == "full" else (pts - plane.origin) @ plane.normal
+        ents = digitize_plane(plane, pts, self, depth=depth)
         if ents:
             self.digitized.extend(ents)
             sc.set_entities(self.digitized)
