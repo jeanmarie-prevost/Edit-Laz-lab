@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 import demo_data  # noqa: E402
 from lidar_app import dxf_io  # noqa: E402
-from lidar_app.core import (Entity, detect_facades, facade_entities,  # noqa: E402
+from lidar_app.core import (Entity, auto_step, detect_facades, point_count, facade_entities,  # noqa: E402
                             facade_rect_xyz, horizontal_slice, load_point_cloud,
                             project_to_facade, read_geojson, save_slice_laz,
                             uv_to_xyz, vertical_slice, write_geojson)
@@ -59,6 +59,28 @@ def test_read_laz():
 def test_subsample():
     c = load_point_cloud(TMP / "sample.laz", step=10)
     assert abs(len(c) - len(sample_cloud()) / 10) <= 1
+    assert c.step == 10 and c.total_points == len(sample_cloud())
+
+
+def test_chunked_read_matches_stride():
+    """Lecture par petits blocs = même résultat qu'un pas global."""
+    full = sample_cloud()
+    for step in (1, 7):
+        c = load_point_cloud(TMP / "sample.laz", step=step, chunk_size=10_007)
+        assert np.array_equal(c.xyz, full.xyz[::step])
+        assert np.array_equal(c.rgb, full.rgb[::step])
+        assert np.array_equal(c.classification, full.classification[::step])
+
+
+def test_max_points_and_progress():
+    seen = []
+    c = load_point_cloud(TMP / "sample.laz", max_points=50_000,
+                         chunk_size=20_000, progress=seen.append)
+    assert len(c) <= 50_000 and c.step == auto_step(len(sample_cloud()), 50_000)
+    assert point_count(TMP / "sample.laz") == len(sample_cloud())
+    assert seen and seen[-1] == 1.0 and seen == sorted(seen)
+    assert auto_step(10, None) == 1 and auto_step(10, 20) == 1
+    assert auto_step(100, 30) == 4
 
 
 # ---------------------------------------------------------------- coupes
@@ -100,6 +122,22 @@ def test_detect_four_facades():
     assert widths == [12, 12, 20, 20], widths
     for f in fs:
         assert f.z_min < 0.2 and f.z_max > 8.8
+
+
+def test_detect_on_sample():
+    """Gros nuage : détection sur un échantillon, indices valides dans le
+    nuage complet, et pas de fausses façades (bandes sol + toit)."""
+    xyz = sample_cloud().xyz
+    fs = detect_facades(xyz, min_inliers=500, max_points=60_000)
+    assert len(fs) == 4, [f.label() for f in fs]
+    for f in fs:
+        assert f.indices.max() < len(xyz)
+        d = np.abs((xyz[f.indices, :2] - f.origin[:2]) @ f.normal[:2])
+        assert np.all(d < 0.05)
+    # Sans limite de taille d'échantillon ni filtre, un nuage dense accepte
+    # des bandes de sol ; avec le filtre de couverture verticale, non.
+    fs = detect_facades(xyz, min_inliers=150, max_points=None)
+    assert len(fs) == 4, [f.label() for f in fs]
 
 
 def test_facade_coordinates():

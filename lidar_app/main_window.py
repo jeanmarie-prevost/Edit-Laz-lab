@@ -8,14 +8,16 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QListWidget,
-                               QMainWindow, QMessageBox, QPushButton,
+                               QMainWindow, QMessageBox, QProgressDialog,
+                               QPushButton,
                                QScrollArea, QSpinBox, QSplitter, QVBoxLayout,
                                QWidget)
 from pyvistaqt import QtInteractor
 
 from . import dxf_io
-from .core import (detect_facades, facade_entities, load_point_cloud,
-                   read_geojson, save_slice_laz, write_geojson)
+from .core import (auto_step, detect_facades, facade_entities,
+                   load_point_cloud, point_count, read_geojson, save_slice_laz,
+                   write_geojson)
 from .digitize import digitize_facade
 from .viewer import LidarScene
 
@@ -79,6 +81,19 @@ class MainWindow(QMainWindow):
         self.sp_step.setToolTip("Sous-échantillonnage à la lecture (gros nuages)")
         row.addWidget(self.sp_step)
         f.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Points max. chargés"))
+        self.sp_maxpts = QSpinBox()
+        self.sp_maxpts.setRange(0, 2000)
+        self.sp_maxpts.setValue(20)
+        self.sp_maxpts.setSuffix(" M")
+        self.sp_maxpts.setSpecialValueText("sans limite")
+        self.sp_maxpts.setToolTip(
+            "Au-delà, le fichier est sous-échantillonné à la lecture pour "
+            "protéger la mémoire (0 = sans limite). Compter environ 60 octets "
+            "par point chargé.")
+        row.addWidget(self.sp_maxpts)
+        f.addLayout(row)
         self.lb_info = QLabel("Aucun fichier")
         self.lb_info.setWordWrap(True)
         f.addWidget(self.lb_info)
@@ -137,6 +152,8 @@ class MainWindow(QMainWindow):
         self.sp_min = QSpinBox()
         self.sp_min.setRange(10, 10_000_000)
         self.sp_min.setValue(1000)
+        self.sp_min.setToolTip("Comptés sur l'échantillon de détection "
+                               "(1 million de points au plus)")
         form.addRow("Points min.", self.sp_min)
         self.sp_max = QSpinBox()
         self.sp_max.setRange(1, 500)
@@ -242,19 +259,57 @@ class MainWindow(QMainWindow):
             self.open_file(path)
 
     def open_file(self, path: str):
+        max_pts = self.sp_maxpts.value() * 1_000_000 or None
         try:
-            with _Busy():
-                cloud = load_point_cloud(path, step=self.sp_step.value())
-                self.digitized = []
-                self.lst_fac.clear()
-                self.scene.set_cloud(cloud)
+            total = point_count(path)
         except Exception as exc:
             QMessageBox.critical(self, "Erreur de lecture", f"{path}\n\n{exc}")
             return
+        step = max(self.sp_step.value(), auto_step(total, max_pts))
+        dlg = QProgressDialog(f"Lecture de {Path(path).name}…", "Annuler",
+                              0, 1000, self)
+        dlg.setWindowTitle("Ouverture")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(300)
+
+        class _Cancelled(Exception):
+            pass
+
+        def progress(frac):
+            dlg.setValue(int(frac * 1000))
+            QApplication.processEvents()  # la fenêtre reste réactive
+            if dlg.wasCanceled():
+                raise _Cancelled()
+
+        try:
+            with _Busy():
+                cloud = load_point_cloud(path, step=step, progress=progress)
+                dlg.setLabelText("Affichage…")
+                QApplication.processEvents()
+                self.digitized = []
+                self.lst_fac.clear()
+                self.scene.set_cloud(cloud)
+        except _Cancelled:
+            self.statusBar().showMessage("Ouverture annulée")
+            return
+        except MemoryError:
+            QMessageBox.critical(
+                self, "Mémoire insuffisante",
+                f"{path}\n\n{total:,} points : mémoire insuffisante. Baissez "
+                "« Points max. chargés » ou augmentez « Garder 1 point sur ».")
+            return
+        except Exception as exc:
+            QMessageBox.critical(self, "Erreur de lecture", f"{path}\n\n{exc}")
+            return
+        finally:
+            dlg.close()
         lo, hi = cloud.bounds
         crs = "CRS présent" if cloud.crs_wkt else "pas de CRS"
+        loaded = f"{len(cloud):,} points"
+        if cloud.step > 1:
+            loaded += f" chargés sur {total:,} (1 sur {cloud.step})"
         self.lb_info.setText(
-            f"<b>{Path(path).name}</b><br>{len(cloud):,} points — {crs}<br>"
+            f"<b>{Path(path).name}</b><br>{loaded} — {crs}<br>"
             f"X {lo[0]:.2f} → {hi[0]:.2f}<br>Y {lo[1]:.2f} → {hi[1]:.2f}<br>"
             f"Z {lo[2]:.2f} → {hi[2]:.2f}".replace(",", " "))
         self._set_enabled(True)

@@ -27,6 +27,8 @@ class PointCloud:
     classification: np.ndarray | None = None  # (N,)
     crs_wkt: str | None = None
     path: str | None = None
+    total_points: int = 0   # nombre de points dans le fichier
+    step: int = 1           # 1 point gardé sur ``step``
 
     def __len__(self) -> int:
         return len(self.xyz)
@@ -36,43 +38,102 @@ class PointCloud:
         return self.xyz.min(axis=0), self.xyz.max(axis=0)
 
 
-def load_point_cloud(path: str | Path, step: int = 1) -> PointCloud:
-    """Lit un fichier LAS ou LAZ (laspy + lazrs).
+def point_count(path: str | Path) -> int:
+    """Nombre de points annoncé dans l'en-tête, sans lire les points."""
+    import laspy
 
-    ``step`` > 1 garde un point sur ``step`` (sous-échantillonnage simple).
+    with laspy.open(str(path)) as f:
+        return int(f.header.point_count)
+
+
+def auto_step(n_points: int, max_points: int | None) -> int:
+    """Pas de sous-échantillonnage minimal pour ne pas dépasser ``max_points``."""
+    if not max_points or n_points <= max_points:
+        return 1
+    return int(math.ceil(n_points / max_points))
+
+
+def load_point_cloud(path: str | Path, step: int = 1,
+                     max_points: int | None = None,
+                     chunk_size: int = 2_000_000,
+                     progress=None) -> PointCloud:
+    """Lit un fichier LAS ou LAZ (laspy + lazrs) par blocs.
+
+    - ``step`` > 1 garde un point sur ``step`` ;
+    - ``max_points`` augmente au besoin ``step`` pour ne pas charger plus de
+      points (protège la mémoire sur les très gros fichiers) ;
+    - ``progress(fraction)`` est appelé après chaque bloc (de 0 à 1).
+
+    La lecture par blocs évite de garder en mémoire le fichier brut complet :
+    seuls les tableaux finaux (X/Y/Z, couleurs, classes) sont alloués.
     """
     import laspy
 
-    las = laspy.read(str(path))
-    sl = slice(None, None, max(1, int(step)))
-    xyz = np.column_stack(
-        [np.asarray(las.x)[sl], np.asarray(las.y)[sl], np.asarray(las.z)[sl]]
-    ).astype(np.float64)
+    with laspy.open(str(path)) as reader:
+        header = reader.header
+        total = int(header.point_count)
+        step = max(1, int(step), auto_step(total, max_points))
+        n_out = len(range(0, total, step))
+        dims = set(header.point_format.dimension_names)
+        has_rgb = {"red", "green", "blue"} <= dims
 
-    dims = set(las.point_format.dimension_names)
-    rgb = None
-    if {"red", "green", "blue"} <= dims:
-        r, g, b = (np.asarray(las[c])[sl] for c in ("red", "green", "blue"))
-        rgb = np.column_stack([r, g, b]).astype(np.float64)
-        if rgb.size and rgb.max() > 255:  # LAS stocke souvent sur 16 bits
-            rgb = rgb / 256.0
-        rgb = np.clip(rgb, 0, 255).astype(np.uint8)
-        if rgb.size and rgb.max() == 0:
-            rgb = None
-    intensity = np.asarray(las.intensity)[sl] if "intensity" in dims else None
-    classification = (
-        np.asarray(las.classification)[sl] if "classification" in dims else None
-    )
+        xyz = np.empty((n_out, 3), dtype=np.float64)
+        rgb = np.empty((n_out, 3), dtype=np.uint16) if has_rgb else None
+        intensity = (np.empty(n_out, dtype=np.uint16)
+                     if "intensity" in dims else None)
+        classification = (np.empty(n_out, dtype=np.uint8)
+                          if "classification" in dims else None)
 
-    crs_wkt = None
-    try:
-        crs = las.header.parse_crs()
-        if crs is not None:
-            crs_wkt = crs.to_wkt()
-    except Exception:  # pyproj absent ou VLR illisible
+        read = out = 0
+        for chunk in reader.chunk_iterator(chunk_size):
+            n = len(chunk)
+            first = (-read) % step  # premier point du bloc à garder
+            sl = slice(first, None, step)
+            k = len(range(first, n, step))
+            o = slice(out, out + k)
+            xyz[o, 0] = np.asarray(chunk.x)[sl]
+            xyz[o, 1] = np.asarray(chunk.y)[sl]
+            xyz[o, 2] = np.asarray(chunk.z)[sl]
+            if rgb is not None:
+                for i, c in enumerate(("red", "green", "blue")):
+                    rgb[o, i] = np.asarray(chunk[c])[sl]
+            if intensity is not None:
+                intensity[o] = np.asarray(chunk.intensity)[sl]
+            if classification is not None:
+                classification[o] = np.asarray(chunk.classification)[sl]
+            read += n
+            out += k
+            if progress is not None:
+                progress(min(1.0, read / max(total, 1)))
+
         crs_wkt = None
+        try:
+            crs = header.parse_crs()
+            if crs is not None:
+                crs_wkt = crs.to_wkt()
+        except Exception:  # pyproj absent ou VLR illisible
+            crs_wkt = None
 
-    return PointCloud(xyz, rgb, intensity, classification, crs_wkt, str(path))
+    # En-tête parfois faux : on tronque à ce qui a vraiment été lu.
+    xyz = xyz[:out]
+    if rgb is not None:
+        rgb = rgb[:out]
+        mx = int(rgb.max()) if out else 0
+        if mx == 0:
+            rgb = None
+        else:
+            if mx > 255:  # couleurs sur 16 bits
+                rgb >>= 8
+            rgb = rgb.astype(np.uint8)
+    if intensity is not None:
+        intensity = intensity[:out]
+    if classification is not None:
+        classification = classification[:out]
+
+    cloud = PointCloud(xyz, rgb, intensity, classification, crs_wkt, str(path))
+    cloud.total_points = total
+    cloud.step = step
+    return cloud
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +249,20 @@ def _largest_run(u: np.ndarray, bin_size: float = 0.5) -> np.ndarray:
     return (bins >= best[0]) & (bins <= best[1])
 
 
+def _vertical_coverage(z: np.ndarray, bin_size: float = 0.5) -> float:
+    """Part des tranches de hauteur (entre le bas et le haut du plan) qui
+    contiennent des points : ~1 pour un mur, faible pour sol + toit."""
+    if len(z) == 0:
+        return 0.0
+    lo, hi = np.percentile(z, [0.5, 99.5])
+    if hi - lo < bin_size:
+        return 0.0
+    bins = np.floor((z[(z >= lo) & (z <= hi)] - lo) / bin_size).astype(int)
+    counts = np.bincount(bins)
+    occupied = counts >= max(2, 0.02 * len(z) / len(counts))
+    return float(occupied.mean())
+
+
 def _make_facade(fid: int, xyz: np.ndarray, idx: np.ndarray,
                  center: np.ndarray) -> Facade:
     pts = xyz[idx]
@@ -216,6 +291,9 @@ def detect_facades(
     merge_dist: float = 0.10,
     sample_size: int = 30000,
     seed: int | None = 0,
+    max_points: int | None = 1_000_000,
+    min_vertical_coverage: float = 0.5,
+    max_failures: int = 10,
 ) -> list[Facade]:
     """Détecte les plans verticaux par RANSAC itératif.
 
@@ -225,31 +303,49 @@ def detect_facades(
     peuplé, puis ses points sont retirés et on recommence. Les plans parallèles
     (écart d'angle < ``angle_tol_deg``) et proches (< ``merge_dist`` m) sont
     fusionnés à la fin.
+
+    Gros nuages : la détection travaille sur un tirage aléatoire de
+    ``max_points`` points au plus (``min_inliers`` se compte alors sur cet
+    échantillon) ; les indices des façades renvoyées pointent toujours dans
+    ``xyz``. Un plan n'est retenu que si ses points couvrent au moins
+    ``min_vertical_coverage`` de sa hauteur (élimine les bandes de sol et de
+    toit alignées par hasard dans les nuages denses). La recherche s'arrête
+    après ``max_failures`` plans rejetés d'affilée.
     """
     rng = np.random.default_rng(seed)
-    xyz = np.asarray(xyz, dtype=np.float64)
+    full = np.asarray(xyz)
+    sample_idx = None
+    if max_points and len(full) > max_points:
+        sample_idx = np.sort(rng.choice(len(full), max_points, replace=False))
+        xyz = full[sample_idx].astype(np.float64)
+    else:
+        xyz = full.astype(np.float64, copy=False)
     center = xyz.mean(axis=0)
     xy = xyz[:, :2] - center[:2]  # recentré : précision numérique
     remaining = np.arange(len(xyz))
     groups: list[np.ndarray] = []
+    failures = 0
 
     while len(groups) < max_facades and len(remaining) >= min_inliers:
         sub = remaining
         if len(sub) > sample_size:
             sub = rng.choice(remaining, sample_size, replace=False)
         sxy = xy[sub]
-        best_n, best_d, best_count = None, 0.0, 0
-        for _ in range(iterations):
-            i, j = rng.integers(0, len(sub), 2)
-            v = sxy[j] - sxy[i]
-            norm = math.hypot(v[0], v[1])
-            if norm < 0.3:
-                continue
-            n = np.array([-v[1], v[0]]) / norm
-            d = -n @ sxy[i]
-            count = int(np.count_nonzero(np.abs(sxy @ n + d) < dist_thresh))
-            if count > best_count:
-                best_n, best_d, best_count = n, d, count
+        # Toutes les droites candidates évaluées d'un coup (vectorisé).
+        i, j = rng.integers(0, len(sub), (2, iterations))
+        v = sxy[j] - sxy[i]
+        norm = np.hypot(v[:, 0], v[:, 1])
+        ok = norm >= 0.3
+        best_n = None
+        if ok.any():
+            nrm = np.column_stack([-v[ok, 1], v[ok, 0]]) / norm[ok, None]
+            dd = -np.einsum("ij,ij->i", nrm, sxy[i[ok]])
+            counts = np.zeros(len(nrm), dtype=np.int64)
+            for b in range(0, len(nrm), 64):  # par lots : mémoire bornée
+                dist = np.abs(sxy @ nrm[b:b + 64].T + dd[b:b + 64])
+                counts[b:b + 64] = np.count_nonzero(dist < dist_thresh, axis=0)
+            k = int(np.argmax(counts))
+            best_n, best_d = nrm[k], dd[k]
         if best_n is None:
             break
         # Inliers sur tous les points restants, puis raffinement ACP.
@@ -263,11 +359,16 @@ def detect_facades(
         u = (xy[inl] - c) @ np.array([-n[1], n[0]])
         keep = _largest_run(u)
         seg = inl[keep]
-        if len(seg) < min_inliers:
+        if len(seg) < min_inliers or (
+                _vertical_coverage(xyz[seg, 2]) < min_vertical_coverage):
             # Le meilleur plan est trop épars : on retire ses points pour ne
             # pas boucler indéfiniment dessus, sans créer de façade.
             remaining = np.setdiff1d(remaining, inl, assume_unique=True)
+            failures += 1
+            if failures >= max_failures:
+                break
             continue
+        failures = 0
         groups.append(seg)
         remaining = np.setdiff1d(remaining, seg, assume_unique=True)
 
@@ -292,6 +393,9 @@ def detect_facades(
                 break
 
     facades = [_make_facade(k + 1, xyz, g, center) for k, g in enumerate(groups)]
+    if sample_idx is not None:
+        for f in facades:
+            f.indices = sample_idx[f.indices]
     facades.sort(key=lambda f: -f.n_points)
     for k, f in enumerate(facades, 1):
         f.id = k

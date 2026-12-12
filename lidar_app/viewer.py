@@ -24,11 +24,15 @@ FACADE_COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
 ENTITY_COLORS = {"line": "red", "polygon": "blue", "facade": "green"}
 
 
+def _fmt(n: int) -> str:
+    return f"{n:,}".replace(",", "\u202f")  # espace fine insécable
+
+
 class LidarScene:
     """État de la scène et rendu dans un plotter PyVista."""
 
     def __init__(self, plotter, point_size: float = 2.0,
-                 max_display_points: int = 3_000_000):
+                 max_display_points: int = 2_000_000):
         self.plotter = plotter
         self.point_size = point_size
         self.max_display_points = max_display_points
@@ -45,6 +49,7 @@ class LidarScene:
         self.on_change = None  # rappel(scene) après chaque mise à jour
         self._offset = np.zeros(3)
         self._first_render = True
+        self._shown = 0
 
     # -- données ------------------------------------------------------------
     def set_cloud(self, cloud: PointCloud) -> None:
@@ -101,6 +106,19 @@ class LidarScene:
                                   self.thickness)
         return np.ones(len(xyz), dtype=bool)
 
+    def display_indices(self) -> np.ndarray:
+        """Indices des points à afficher : ceux de la coupe, décimés pour ne
+        pas dépasser ``max_display_points`` (la carte graphique et VTK
+        saturent au-delà de quelques millions de points)."""
+        n_max = self.max_display_points
+        if self.mode == "full":
+            n = len(self.cloud)
+            return np.arange(0, n, max(1, int(np.ceil(n / n_max))))
+        idx = np.flatnonzero(self.visible_mask())
+        if len(idx) > n_max:
+            idx = idx[:: int(np.ceil(len(idx) / n_max))]
+        return idx
+
     def status_text(self) -> str:
         if self.cloud is None:
             return "Aucun nuage chargé"
@@ -109,7 +127,14 @@ class LidarScene:
         else:
             cut = (f"coupe {self.mode.upper()} = {self.position[self.mode]:.2f} m "
                    f"(ép. {self.thickness:.2f} m)")
-        return f"{len(self.cloud):,} points — {cut}".replace(",", " ")
+        n = len(self.cloud)
+        shown = self._shown
+        txt = f"{_fmt(n)} points chargés"
+        if self.cloud.step > 1:
+            txt += f" (1 sur {self.cloud.step})"
+        if self.mode != "full" or shown < n:
+            txt += f", {_fmt(shown)} affichés"
+        return f"{txt} — {cut}"
 
     # -- rendu --------------------------------------------------------------
     def refresh(self) -> None:
@@ -120,10 +145,8 @@ class LidarScene:
         if self.cloud is None:
             p.render()
             return
-        mask = self.visible_mask()
-        idx = np.flatnonzero(mask)
-        if len(idx) > self.max_display_points:
-            idx = idx[:: int(np.ceil(len(idx) / self.max_display_points))]
+        idx = self.display_indices()
+        self._shown = len(idx)
         if len(idx):
             pts = (self.cloud.xyz[idx] - self._offset).astype(np.float32)
             poly = pv.PolyData(pts)
@@ -192,10 +215,13 @@ def main(argv=None):
     ap.add_argument("file")
     ap.add_argument("--facades", action="store_true", help="détecter les façades")
     ap.add_argument("--step", type=int, default=1, help="garder 1 point sur N")
+    ap.add_argument("--max-points", type=int, default=20_000_000,
+                    help="nombre max. de points chargés (0 = sans limite)")
     ap.add_argument("--screenshot", help="rendu hors écran vers ce PNG")
     args = ap.parse_args(argv)
 
-    cloud = load_point_cloud(args.file, step=args.step)
+    cloud = load_point_cloud(args.file, step=args.step,
+                             max_points=args.max_points or None)
     plotter = pv.Plotter(off_screen=bool(args.screenshot))
     scene = LidarScene(plotter)
     scene.set_cloud(cloud)
