@@ -259,24 +259,28 @@ def world_file_lines(extent, res: float) -> list[str]:
 
 def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
                  dmin: float, dmax: float, cmap: str = "jet_r",
-                 stat: str = "front", background=(255, 255, 255),
+                 stat: str = "front", background=None,
                  max_pixels: int = 600_000_000):
     """Orthoimage « points » : chaque point colore le pixel où il tombe
     (pixel de ``res`` m), sans interpolation ni remplissage, comme un
     rendu de nuage vu de face. Quand plusieurs points tombent dans le même
     pixel, le plus en avant (``stat='front'``) ou le plus en retrait
-    (``'back'``) l'emporte. Les pixels sans point gardent ``background``.
+    (``'back'``) l'emporte.
 
-    Travaille directement en octets (RGB uint8) : une façade de 8 × 8 m à
-    1 mm (64 millions de pixels) tient en 200 Mo.
-    Renvoie ``(rgb, extent)``, ligne 0 = haut de l'image."""
+    ``background=None`` (défaut) : image RGBA, pixels sans point
+    transparents. Sinon couleur RGB du fond, par ex. (255, 255, 255).
+
+    Travaille directement en octets : une façade de 8 × 8 m à 1 mm
+    (64 millions de pixels) tient en 256 Mo.
+    Renvoie ``(image, extent)``, ligne 0 = haut de l'image."""
     from matplotlib import colormaps
 
     uv = np.asarray(uv, dtype=np.float64)
     d = np.asarray(depth, dtype=np.float32)
     res = float(res)
     if len(uv) == 0:
-        return np.full((1, 1, 3), background, np.uint8), (0, res, 0, res)
+        nb = 4 if background is None else 3
+        return np.zeros((1, 1, nb), np.uint8), (0, res, 0, res)
     u0, v0 = uv.min(axis=0)
     u1, v1 = uv.max(axis=0)
     nx = int(np.floor((u1 - u0) / res)) + 1
@@ -289,16 +293,22 @@ def splat_points(uv: np.ndarray, depth: np.ndarray, res: float,
     iy = ((v1 - uv[:, 1]) / res).astype(np.int64)  # ligne 0 en haut
     np.clip(ix, 0, nx - 1, out=ix)
     np.clip(iy, 0, ny - 1, out=iy)
-    lut = (colormaps[cmap](np.linspace(0, 1, 256))[:, :3] * 255).round()
+    nb = 4 if background is None else 3
+    lut = (colormaps[cmap](np.linspace(0, 1, 256))[:, :nb] * 255).round()
     lut = lut.astype(np.uint8)
+    if nb == 4:
+        lut[:, 3] = 255
     if dmax <= dmin:
         dmax = dmin + 0.01
     k = np.clip((d - dmin) / (dmax - dmin) * 255, 0, 255).astype(np.uint8)
     order = np.argsort(d if stat != "back" else -d, kind="stable")
-    img = np.empty((ny * nx, 3), dtype=np.uint8)
-    img[:] = background
+    if nb == 4:
+        img = np.zeros((ny * nx, 4), dtype=np.uint8)  # transparent
+    else:
+        img = np.empty((ny * nx, 3), dtype=np.uint8)
+        img[:] = background
     img[(iy * nx + ix)[order]] = lut[k[order]]  # la dernière écriture gagne
-    return img.reshape(ny, nx, 3), (u0, u0 + nx * res, v1 - ny * res, v1)
+    return img.reshape(ny, nx, nb), (u0, u0 + nx * res, v1 - ny * res, v1)
 
 
 def write_orthoimage(path, rgba: np.ndarray, extent, res: float,

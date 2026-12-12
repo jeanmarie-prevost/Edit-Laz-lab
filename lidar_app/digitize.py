@@ -353,6 +353,11 @@ def _dialog_class():
                 "pixel (pixels blancs entre les points si le nuage est moins "
                 "dense que le pixel). Carte remplie : relief interpolé.")
             f.addRow("Rendu orthoimage", self.cb_ortho)
+            self.ck_transp = QCheckBox("Fond transparent (sinon blanc)")
+            self.ck_transp.setChecked(True)
+            self.ck_transp.setToolTip("Pixels sans point transparents dans "
+                                      "le TIFF ou le PNG (canal alpha)")
+            f.addRow(self.ck_transp)
             self.sp_ortho_res = dspin(0.0005, 0.5, 0.001, 0.0005, 4)
             self.sp_ortho_res.setToolTip(
                 "Taille d'un pixel de l'orthoimage. 0,001 m = 1 mm = 1000 "
@@ -464,7 +469,8 @@ def _dialog_class():
                 rgb, ext = relief.splat_points(
                     self.uv_all[m], self.depth_all[m], res,
                     self.sp_dmin.value(), self.sp_dmax.value(), self._cmap(),
-                    stat)
+                    stat, None if self.ck_transp.isChecked()
+                    else (255, 255, 255))
                 return rgb, ext, res
             # Pixel plus fin que le nuage : les pixels sans point prennent la
             # valeur de la carte au pas de la densité (pas de criblage).

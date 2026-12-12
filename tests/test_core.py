@@ -615,8 +615,11 @@ def test_orthoimage_png_and_world_file():
     from lidar_app.relief import splat_points
     rgb, e = splat_points(np.array([[0, 0], [0.0005, 0.0002], [0.01, 0.005]]),
                           np.array([0.0, -0.2, 0.0]), 0.001, -0.3, 0.02)
-    assert rgb.shape == (6, 11, 3) and np.allclose(e, (0, 0.011, -0.001, 0.005))
-    assert tuple(rgb[0, 0]) == (255, 255, 255)  # pas de point : blanc
+    assert rgb.shape == (6, 11, 4) and np.allclose(e, (0, 0.011, -0.001, 0.005))
+    assert rgb[0, 0, 3] == 0 and rgb[-1, 0, 3] == 255  # pas de point : transparent
+    white, _ = splat_points(np.array([[0, 0], [0.01, 0.005]]), np.zeros(2),
+                            0.001, -0.3, 0.02, background=(255, 255, 255))
+    assert white.shape == (6, 11, 3) and tuple(white[0, 0]) == (255, 255, 255)
     assert rgb[-1, 0, 2] > 150 and rgb[-1, 0, 0] == 0  # mur (front) : bleu
     rgb, _ = splat_points(np.array([[0, 0], [0.0005, 0.0002]]),
                           np.array([0.0, -0.28]), 0.001, -0.3, 0.02,
@@ -680,17 +683,22 @@ def test_relief_dialog_hd_exports():
     files = dlg.export_ortho(TMP / "facade_pts.tif", 0.001, "points")
     assert files[1].endswith(".tfw")
     im = Image.open(files[0])
-    assert im.mode == "RGB" and abs(im.info["dpi"][0] - 25.4) < 0.01
+    assert im.mode == "RGBA" and abs(im.info["dpi"][0] - 25.4) < 0.01
     u_span = np.ptp(plane.project(pts)[:, 0])
     assert abs(im.size[0] - u_span / 0.001) <= 2
     a = np.asarray(im)
     # Nuage de démo peu dense : beaucoup de blanc entre les points, et des
     # pixels bleus (mur, palette arc-en-ciel) et chauds (vitrages en retrait).
-    white = (a == 255).all(axis=2)
-    assert 0.5 < white.mean() < 1.0
-    px = a[~white]
+    empty = a[..., 3] == 0  # fond transparent
+    assert 0.5 < empty.mean() < 1.0
+    px = a[~empty]
     assert (px[:, 2] > 150).mean() > 0.5
     assert ((px[:, 0] > 150) & (px[:, 2] < 120)).any()
+    png = dlg.export_ortho(TMP / "facade_pts.png", 0.002, "points")
+    assert Image.open(png[0]).mode == "RGBA" and png[1].endswith(".pgw")
+    dlg.ck_transp.setChecked(False)
+    rgb, _, _ = dlg.orthoimage(0.002, "points")
+    assert rgb.shape[2] == 3 and (rgb == 255).all(axis=2).any()
     tfw = [float(x) for x in Path(files[1]).read_text().split()]
     assert tfw[0] == 0.001 and tfw[3] == -0.001
     dlg.close()
