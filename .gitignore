@@ -12,3 +12,6 @@ dist/
 *.geojson
 *.png
 !docs/*.png
+!packaging/icons/*.png
+!lidar_app/resources/*.png
+installers/
