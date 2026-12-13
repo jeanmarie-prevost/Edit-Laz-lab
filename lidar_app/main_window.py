@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
@@ -19,8 +21,10 @@ from . import dxf_io
 from .core import (auto_step, detect_facades, facade_entities,
                    load_point_cloud, point_count, read_geojson, save_slice_laz,
                    write_geojson)
-from .digitize import digitize_facade, digitize_plane
+from .digitize import PALETTES, digitize_facade, digitize_plane
 from .navcube import HOME_VIEW, STANDARD_VIEWS
+from .slice3d import (DEPTH_RULES, LAYER_PRESETS, SNAP_RULES, FacadeSlice,
+                      SliceDigitizer)
 from .ucs import UCS, WorkPlane
 from .viewer import LidarScene
 
@@ -91,6 +95,7 @@ class MainWindow(QMainWindow):
         cube.on_hover = lambda name: self.statusBar().showMessage(
             f"Vue : {name}" if name else self.scene.status_text())
         self.digitized = []  # entités digitalisées / importées
+        self.slice_dig: SliceDigitizer | None = None  # saisie dans la tranche
         self._syncing = False
 
         splitter = QSplitter(Qt.Horizontal)
@@ -275,6 +280,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(g)
         self.grp_fac = g
 
+        lay.addWidget(self._build_slice_group())
+
         g = QGroupBox("Digitalisation et export")
         v = QVBoxLayout(g)
         b = QPushButton("Digitaliser la façade sélectionnée…")
@@ -323,6 +330,111 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         return w
 
+    def _build_slice_group(self) -> QGroupBox:
+        """Tranche 3D de façade colorée par profondeur + dessin DXF 3D."""
+        g = QGroupBox("Tranche 3D de façade : dessin DXF dans le nuage")
+        form = QFormLayout(g)
+        row = QHBoxLayout()
+        b = QPushButton("Isoler la tranche")
+        b.setToolTip("Façade sélectionnée : garde les points entre « Relief : "
+                     "derrière » et « Relief : devant », colorés par profondeur, "
+                     "et place la vue face au mur")
+        b.clicked.connect(self.slice_isolate)
+        row.addWidget(b)
+        b = QPushButton("Nuage complet")
+        b.clicked.connect(self.slice_exit)
+        row.addWidget(b)
+        form.addRow(row)
+        self.cb_slice_cmap = QComboBox()
+        for label, name in PALETTES:
+            self.cb_slice_cmap.addItem(label, name)
+        self.cb_slice_cmap.currentIndexChanged.connect(self._slice_style)
+        form.addRow("Palette", self.cb_slice_cmap)
+        row = QHBoxLayout()
+        self.sp_dmin = QDoubleSpinBox()
+        self.sp_dmax = QDoubleSpinBox()
+        for sp, val in ((self.sp_dmin, -0.30), (self.sp_dmax, 0.02)):
+            sp.setRange(-5, 5)
+            sp.setDecimals(2)
+            sp.setSingleStep(0.01)
+            sp.setSuffix(" m")
+            sp.setValue(val)
+            sp.editingFinished.connect(self._slice_style)
+            row.addWidget(sp)
+        b = QPushButton("Auto")
+        b.setToolTip("Échelle par défaut, comme les orthoimages")
+        b.clicked.connect(self.slice_auto_scale)
+        row.addWidget(b)
+        form.addRow("Échelle", row)
+        self.sp_slice_pt = QDoubleSpinBox()
+        self.sp_slice_pt.setRange(1, 20)
+        self.sp_slice_pt.setDecimals(0)
+        self.sp_slice_pt.setValue(3)
+        self.sp_slice_pt.setSuffix(" px")
+        self.sp_slice_pt.valueChanged.connect(self._slice_style)
+        form.addRow("Taille des points", self.sp_slice_pt)
+
+        self.bt_draw = QPushButton("Dessiner dans la vue 3D")
+        self.bt_draw.setCheckable(True)
+        self.bt_draw.setToolTip(
+            "Clic gauche : sommet accroché au point du nuage ; clic droit ou "
+            "Entrée : terminer ; Retour arrière : annuler le dernier sommet ; "
+            "Échap : abandonner. Glisser garde la rotation / le zoom.")
+        self.bt_draw.toggled.connect(self.slice_draw_toggled)
+        form.addRow(self.bt_draw)
+        self.cb_draw_mode = QComboBox()
+        self.cb_draw_mode.addItem("Polygone (fermé)", "polygon")
+        self.cb_draw_mode.addItem("Polyligne (ouverte)", "line")
+        self.cb_draw_mode.currentIndexChanged.connect(self._slice_dig_settings)
+        form.addRow("Entité", self.cb_draw_mode)
+        self.cb_layer = QComboBox()
+        self.cb_layer.setEditable(True)
+        self.cb_layer.addItems(list(LAYER_PRESETS))
+        self.cb_layer.setCurrentText("FENETRES")
+        self.cb_layer.setToolTip("Calque DXF de l'entité (nom libre possible)")
+        self.cb_layer.currentTextChanged.connect(self._slice_dig_settings)
+        form.addRow("Calque", self.cb_layer)
+        self.cb_snap = QComboBox()
+        for label, key in SNAP_RULES:
+            self.cb_snap.addItem(label, key)
+        form.addRow("Accrochage", self.cb_snap)
+        self.sp_snap_px = QSpinBox()
+        self.sp_snap_px.setRange(1, 50)
+        self.sp_snap_px.setValue(6)
+        self.sp_snap_px.setSuffix(" px")
+        form.addRow("Rayon d'accrochage", self.sp_snap_px)
+        self.cb_depth_rule = QComboBox()
+        for label, key in DEPTH_RULES:
+            self.cb_depth_rule.addItem(label, key)
+        self.cb_depth_rule.currentIndexChanged.connect(self._slice_dig_settings)
+        form.addRow("Profondeur", self.cb_depth_rule)
+        self.sp_fixed_depth = QDoubleSpinBox()
+        self.sp_fixed_depth.setRange(-5, 5)
+        self.sp_fixed_depth.setDecimals(3)
+        self.sp_fixed_depth.setSingleStep(0.01)
+        self.sp_fixed_depth.setSuffix(" m")
+        self.sp_fixed_depth.valueChanged.connect(self._slice_dig_settings)
+        form.addRow("Profondeur fixe", self.sp_fixed_depth)
+        self.ck_ortho = QCheckBox("Ortho (segments horizontaux / verticaux)")
+        self.ck_ortho.toggled.connect(self._slice_dig_settings)
+        form.addRow(self.ck_ortho)
+        self.ck_snap_vertex = QCheckBox("Accrocher aux sommets déjà saisis")
+        self.ck_snap_vertex.setChecked(True)
+        form.addRow(self.ck_snap_vertex)
+        row = QHBoxLayout()
+        for text, fn in (("Terminer", self.slice_draw_finish),
+                         ("Annuler sommet", self.slice_draw_undo),
+                         ("Abandonner", self.slice_draw_cancel)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        form.addRow(row)
+        self.lb_slice = QLabel("Sélectionnez une façade puis « Isoler la tranche ».")
+        self.lb_slice.setWordWrap(True)
+        form.addRow(self.lb_slice)
+        self.grp_slice = g
+        return g
+
     def _build_actions(self):
         m = self.menuBar().addMenu("&Fichier")
         a = QAction("Ouvrir…", self, shortcut=QKeySequence.Open)
@@ -360,6 +472,17 @@ class MainWindow(QMainWindow):
         a = QAction("Annuler la saisie de points", self, shortcut="Escape")
         a.triggered.connect(self._cancel_pick)
         mv.addAction(a)
+        # Dessin dans la tranche 3D : Entrée termine, Retour arrière annule le
+        # dernier sommet (sans effet hors du mode dessin).
+        for seq in ("Return", "Enter"):
+            a = QAction("Terminer l'entité (tranche 3D)", self,
+                        shortcut=QKeySequence(seq))
+            a.triggered.connect(lambda: self._draw_key(self.slice_draw_finish))
+            mv.addAction(a)
+        a = QAction("Annuler le dernier sommet (tranche 3D)", self,
+                    shortcut=QKeySequence("Backspace"))
+        a.triggered.connect(lambda: self._draw_key(self.slice_draw_undo))
+        mv.addAction(a)
         mv.addSeparator()
         sub = mv.addMenu("Vues standard (SCU)")
         for name, region in STANDARD_VIEWS.items():
@@ -383,8 +506,14 @@ class MainWindow(QMainWindow):
         if self.scene.cloud is not None:
             fn()
 
+    def _draw_key(self, fn):
+        if self.scene.drawing and not isinstance(
+                QApplication.focusWidget(), (QDoubleSpinBox, QSpinBox)):
+            fn()
+
     def _set_enabled(self, on: bool):
-        for g in (self.grp_cut, self.grp_ucs, self.grp_fac, self.grp_dig):
+        for g in (self.grp_cut, self.grp_ucs, self.grp_fac, self.grp_slice,
+                  self.grp_dig):
             g.setEnabled(on)
 
     # ----------------------------------------------------------- fichiers
@@ -425,6 +554,8 @@ class MainWindow(QMainWindow):
                 QApplication.processEvents()
                 self.digitized = []
                 self.lst_fac.clear()
+                self.bt_draw.setChecked(False)
+                self.slice_dig = None
                 self.scene.set_cloud(cloud)
         except _Cancelled:
             self.statusBar().showMessage("Ouverture annulée")
@@ -548,6 +679,9 @@ class MainWindow(QMainWindow):
         self.plotter.interactor.setFocus()
 
     def _cancel_pick(self):
+        if self.scene.drawing:
+            self.slice_draw_cancel()
+            return
         if self.scene.picking:
             self.scene.cancel_point_pick()
             self.statusBar().showMessage("Saisie annulée")
@@ -572,6 +706,8 @@ class MainWindow(QMainWindow):
         cloud = self.scene.cloud
         if cloud is None:
             return
+        self.bt_draw.setChecked(False)
+        self.slice_dig = None
         with _Busy():
             facades = detect_facades(cloud.xyz, dist_thresh=self.sp_dist.value(),
                                      min_inliers=self.sp_min.value(),
@@ -630,8 +766,182 @@ class MainWindow(QMainWindow):
             sc.set_entities(self.digitized)
         self._update_entity_label()
 
+    # ---------------------------------------------- tranche 3D de façade
+    def _selected_facade(self):
+        row = self.lst_fac.currentRow()
+        if row < 0 or row >= len(self.scene.facades):
+            return None
+        return self.scene.facades[row]
+
+    def slice_isolate(self):
+        f = self._selected_facade()
+        if f is None:
+            QMessageBox.information(self, "Tranche de façade",
+                                    "Détectez puis sélectionnez une façade.")
+            return
+        with _Busy():
+            sl = FacadeSlice.build(self.scene.cloud.xyz, f,
+                                   self.sp_front.value(), self.sp_back.value())
+        if not len(sl):
+            QMessageBox.information(self, "Tranche de façade",
+                                    "Aucun point dans la tranche.")
+            return
+        self._syncing = True
+        self.sp_dmin.setValue(sl.dmin)
+        self.sp_dmax.setValue(sl.dmax)
+        self._syncing = False
+        self._apply_slice_style(sl)
+        if self.slice_dig is None or self.slice_dig.facade is not f:
+            self.slice_dig = SliceDigitizer(f)
+            self._slice_dig_settings()
+        self.act_parallel.setChecked(True)  # vue de face sans perspective
+        self.scene.set_slice(sl)
+        self.lb_slice.setText(
+            f"Façade {f.id} : {len(sl):,} points entre −{sl.back:.2f} m et "
+            f"+{sl.front:.2f} m. Activez « Dessiner dans la vue 3D »."
+            .replace(",", "\u202f"))
+
+    def slice_exit(self):
+        self.bt_draw.setChecked(False)
+        if self.scene.slice is not None:
+            self.scene.set_slice(None)
+        self.lb_slice.setText("Sélectionnez une façade puis « Isoler la tranche ».")
+
+    def _apply_slice_style(self, sl=None):
+        sc = self.scene
+        sl = sl or sc.slice
+        sc.slice_cmap = self.cb_slice_cmap.currentData()
+        sc.slice_point_size = self.sp_slice_pt.value()
+        if sl is not None:
+            sl.dmin, sl.dmax = self.sp_dmin.value(), self.sp_dmax.value()
+
+    def _slice_style(self, *_):
+        if self._syncing:
+            return
+        self._apply_slice_style()
+        if self.scene.slice is not None:
+            self.scene.refresh()
+
+    def slice_auto_scale(self):
+        sl = self.scene.slice
+        if sl is None:
+            return
+        from .digitize import default_depth_range
+        lo, hi = default_depth_range(sl.depth)
+        self._syncing = True
+        self.sp_dmin.setValue(lo)
+        self.sp_dmax.setValue(hi)
+        self._syncing = False
+        self._slice_style()
+
+    def _slice_dig_settings(self, *_):
+        d = self.slice_dig
+        if d is None:
+            return
+        d.set_mode(self.cb_draw_mode.currentData())
+        d.layer = self.cb_layer.currentText().strip() or "FACADE_LIGNES"
+        d.depth_rule = self.cb_depth_rule.currentData()
+        d.fixed_depth = self.sp_fixed_depth.value()
+        d.ortho = self.ck_ortho.isChecked()
+        self._update_sketch()
+
+    def slice_draw_toggled(self, on: bool):
+        sc = self.scene
+        if not on:
+            sc.stop_drawing()
+            if self.slice_dig is not None and self.slice_dig.current:
+                self.slice_draw_finish()
+            return
+        if sc.slice is None:
+            self.slice_isolate()
+            if sc.slice is None:
+                self.bt_draw.setChecked(False)
+                return
+        ok = sc.start_drawing(self._on_draw_click, self.slice_draw_finish)
+        if not ok:
+            self.bt_draw.setChecked(False)
+            QMessageBox.information(self, "Dessin", "Saisie impossible ici.")
+            return
+        self.plotter.interactor.setFocus()
+        self.statusBar().showMessage(
+            "Dessin : clic gauche = sommet, clic droit / Entrée = terminer, "
+            "Retour arrière = annuler le sommet, Échap = abandonner")
+
+    def _on_draw_click(self, x, y):
+        d = self.slice_dig
+        if d is None:
+            return
+        extra = d.vertices() if self.ck_snap_vertex.isChecked() else None
+        p = self.scene.pick_slice_point(x, y, self.sp_snap_px.value(),
+                                        self.cb_snap.currentData(), extra)
+        if p is None:
+            self.statusBar().showMessage("Aucun point du nuage sous le curseur "
+                                         "(augmentez le rayon d'accrochage)")
+            return
+        # Clic sur le premier sommet d'un polygone : fermeture.
+        if d.mode == "polygon" and len(d.current) >= 3 and \
+                np.allclose(p, d.current[0]):
+            self.slice_draw_finish()
+            return
+        q = d.add_point(p)
+        self._update_sketch()
+        self.statusBar().showMessage(
+            f"Sommet {len(d.current)} — {d.describe(q)}")
+
+    def _update_sketch(self):
+        d = self.slice_dig
+        if d is None or self.scene.cloud is None:
+            return
+        self.scene.set_sketch(d.current, closed=d.mode == "polygon")
+
+    def slice_draw_finish(self):
+        d = self.slice_dig
+        if d is None:
+            return
+        e = d.finish()
+        if e is None:
+            if d.current:
+                self.statusBar().showMessage(
+                    "Pas assez de sommets (2 pour une polyligne, 3 pour un "
+                    "polygone)")
+            return
+        self.scene.sketch = []
+        self.digitized.append(e)
+        self.scene.set_entities(self.digitized)
+        self._update_entity_label()
+        self.statusBar().showMessage(
+            f"{'Polygone' if e.closed else 'Polyligne'} de {len(e.points)} "
+            f"sommets ajouté(e) au calque {e.layer}")
+
+    def slice_draw_undo(self):
+        d = self.slice_dig
+        if d is None:
+            return
+        if not d.current and d.done:
+            last = d.done[-1]
+            self.digitized = [e for e in self.digitized if e is not last]
+            d.undo()
+            self.cb_draw_mode.setCurrentIndex(
+                self.cb_draw_mode.findData(d.mode))
+            self.cb_layer.setCurrentText(d.layer)
+            self.scene.sketch = list(d.current)
+            self.scene.set_entities(self.digitized)
+            self._update_entity_label()
+        else:
+            d.undo()
+        self._update_sketch()
+
+    def slice_draw_cancel(self):
+        if self.slice_dig is not None:
+            self.slice_dig.cancel()
+            self._update_sketch()
+            self.statusBar().showMessage("Entité abandonnée")
+
     def clear_entities(self):
         self.digitized = []
+        if self.slice_dig is not None:
+            self.slice_dig.done, self.slice_dig.current = [], []
+            self.scene.sketch = []
         self.scene.set_entities([])
         self._update_entity_label()
 
@@ -697,6 +1007,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         self.scene.cancel_point_pick()
+        self.scene.stop_drawing()
         if self.scene.navcube is not None:
             self.scene.navcube.close()
         self.plotter.close()
