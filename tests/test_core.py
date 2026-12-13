@@ -730,6 +730,185 @@ def test_relief_dialog_hd_exports():
     app.processEvents()
 
 
+# ------------------------------------------------- tranche 3D de façade
+def _south_slice():
+    from lidar_app.slice3d import FacadeSlice
+    xyz, fs = relief_cloud()
+    f = [f for f in fs if abs(f.azimuth - 180) < 5][0]
+    return xyz, f, FacadeSlice.build(xyz, f, front=0.3, back=0.5)
+
+
+def test_slice3d_build_and_frame():
+    from lidar_app.slice3d import FacadeFrame
+    xyz, f, sl = _south_slice()
+    assert len(sl) == len(facade_band_indices(xyz, f, 0.3, 0.5))
+    assert sl.depth.min() >= -0.5 and sl.depth.max() <= 0.3
+    assert (np.abs(sl.depth + demo_data.GLASS_DEPTH) < 0.03).sum() > 300
+    assert -0.5 <= sl.dmin <= -0.15 and 0.02 <= sl.dmax <= 0.1
+    fr = FacadeFrame.from_facade(f)
+    pts = xyz[sl.indices[:1000]]
+    uzd = fr.to_uzd(pts)
+    assert np.allclose(uzd[:, 2], sl.depth[:1000], atol=1e-5)
+    assert np.allclose(fr.to_xyz(uzd), pts, atol=1e-9)
+    assert "façade" in sl.label()
+
+
+def test_slice3d_pick_on_ray():
+    from lidar_app.slice3d import pick_on_ray
+    # Deux points alignés sur le rayon (mur à y=0, vitrage à y=0,2) et un
+    # point décalé : vu depuis y=-10, le visible est le mur.
+    pts = np.array([[0.0, 0.0, 0.0], [0.0, 0.2, 0.0], [0.5, 0.0, 0.0]])
+    o, d = np.array([0.0, -10.0, 0.001]), np.array([0.0, 1.0, 0.0])
+    assert pick_on_ray(pts, o, d, 5, px_size=0.01) == 0
+    assert pick_on_ray(pts, o, d, 5, px_size=0.01, chunk=1) == 0
+    # Le plus proche du rayon : égalité entre 0 et 1, puis le décalage.
+    o2 = np.array([0.0, -10.0, 0.0])
+    assert pick_on_ray(pts[1:], o2, d, 5, px_size=0.01, prefer="nearest") == 0
+    assert pick_on_ray(pts, np.array([0.45, -10, 0]), d, 10, 0.01) == 2
+    # Trop loin du curseur : rien ; derrière la caméra : rien.
+    assert pick_on_ray(pts, np.array([5.0, -10, 0]), d, 5, 0.01) is None
+    assert pick_on_ray(pts, o, -d, 5, 0.01) is None
+    # Perspective : la tolérance grandit avec la distance.
+    assert pick_on_ray(pts, np.array([0.0, -10, 0.05]), d, 5, 0, 0.001) == 0
+    assert pick_on_ray(pts, np.array([0.0, -1, 0.05]), d, 5, 0, 0.001) is None
+
+
+def test_slice3d_digitizer_and_dxf():
+    from lidar_app.slice3d import FacadeFrame, SliceDigitizer
+    _, f, _ = _south_slice()
+    fr = FacadeFrame.from_facade(f)
+    d = SliceDigitizer(f, layer="FENETRES")
+    corners = [(1.0, 1.0, -0.2), (2.0, 1.02, -0.18), (2.01, 2.4, -0.21),
+               (1.0, 2.4, -0.2)]
+    for c in corners:
+        d.add_point(fr.to_xyz(c)[0])
+    e = d.finish()
+    assert e is not None and e.closed and e.layer == "FENETRES"
+    assert np.allclose(fr.to_uzd(e.points), corners, atol=1e-9)  # 3D réel
+    assert "profondeur_min" in e.properties
+    # Profondeur du 1er sommet + ortho : contour plan et rectangle exact.
+    d.depth_rule, d.ortho = "first", True
+    for c in corners:
+        d.add_point(fr.to_xyz(c)[0])
+    d.add_point(fr.to_xyz(corners[0])[0])  # retour au départ : pas de doublon
+    e2 = d.finish()
+    uzd = fr.to_uzd(e2.points)
+    assert len(uzd) == 4 and np.allclose(uzd[:, 2], -0.2)
+    assert e2.properties["profondeur"] == -0.2
+    assert np.isclose(uzd[1, 1], 1.0) and np.isclose(uzd[2, 0], 2.0)
+    # Profondeur fixe, polyligne, sommet manquant puis annulations.
+    d.depth_rule, d.fixed_depth, d.ortho = "fixed", 0.05, False
+    d.set_mode("line")
+    d.add_point(fr.to_xyz([0, 3, 0])[0])
+    assert d.finish() is None and len(d.current) == 1
+    d.add_point(fr.to_xyz([5, 3, -0.4])[0])
+    e3 = d.finish()
+    assert not e3.closed and np.allclose(fr.to_uzd(e3.points)[:, 2], 0.05)
+    assert len(d.vertices()) == 4 + 4 + 2
+    d.undo()                      # rouvre la polyligne
+    assert len(d.current) == 2 and len(d.done) == 2
+    d.cancel()
+    assert not d.current
+    assert "profondeur" in d.describe(e.points[0])
+    path = TMP / "tranche.dxf"
+    dxf_io.write_dxf(path, d.done)
+    assert dxf_io.audit_dxf(path) == 0
+    back = dxf_io.read_entities(path)
+    assert [b.layer for b in back] == ["FENETRES", "FENETRES"]
+    assert np.allclose(back[0].points, e.points)
+    import ezdxf
+    assert ezdxf.readfile(str(path)).layers.get("FENETRES").color == 4
+
+
+def test_slice3d_scene_offscreen():
+    from lidar_app.core import PointCloud
+    from lidar_app.viewer import LidarScene
+    xyz, f, sl = _south_slice()
+    pl = _offscreen_plotter()
+    scene = LidarScene(pl)
+    scene.set_cloud(PointCloud(xyz=xyz))
+    scene.set_facades(relief_cloud()[1])
+    scene.set_slice(sl)
+    assert scene.visible_mask().sum() == len(sl)
+    assert "tranche" in scene.status_text()
+    cam = pl.renderer.GetActiveCamera()
+    assert np.allclose(cam.GetDirectionOfProjection(), -f.normal, atol=1e-6)
+    pl.render()
+    # Un point de la tranche projeté à l'écran est retrouvé par le clic.
+    target = scene.slice_points()[len(sl) // 2]
+    ren = pl.renderer
+    ren.SetWorldPoint(*(target - scene._offset), 1.0)
+    ren.WorldToDisplay()
+    x, y, _ = ren.GetDisplayPoint()
+    p = scene.pick_slice_point(x, y, radius_px=3)
+    assert p is not None and np.linalg.norm((p - target)[[0, 2]]) < 0.15
+    scene.set_sketch([target, target + [1, 0, 0]])
+    img = pl.screenshot(str(TMP / "tranche.png"), return_img=True)
+    assert img.std() > 0
+    scene.set_slice(None)
+    assert scene.visible_mask().all()
+    pl.close()
+
+
+def test_slice3d_main_window_offscreen():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _offscreen_plotter().close()
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from lidar_app.main_window import MainWindow
+        win = MainWindow()
+    except Exception as exc:
+        raise Skip(f"fenêtre Qt/VTK indisponible : {exc}")
+    path = TMP / "relief.laz"
+    if not path.exists():
+        demo_data.write_sample(path, relief=True)
+    win.plotter.ren_win.SetSize(800, 600)  # fenêtre non affichée
+    win.open_file(str(path))
+    win.run_detection()
+    row = [k for k, f in enumerate(win.scene.facades)
+           if abs(f.azimuth - 180) < 5][0]
+    win.lst_fac.setCurrentRow(row)
+    win.slice_isolate()
+    sc = win.scene
+    assert sc.slice is not None and win.slice_dig is not None
+    assert win.act_parallel.isChecked()
+    win.cb_layer.setCurrentText("FENETRES")
+    win.cb_draw_mode.setCurrentIndex(win.cb_draw_mode.findData("polygon"))
+    sc.plotter.render()
+    ren = sc.plotter.renderer
+    if min(ren.GetSize()) < 10:
+        win.close()
+        raise Skip("vue 3D sans taille (plateforme Qt hors écran)")
+    pts = sc.slice_points()
+    picks = pts[np.linspace(0, len(pts) - 1, 4).astype(int)]
+    for t in picks:
+        ren.SetWorldPoint(*(t - sc._offset), 1.0)
+        ren.WorldToDisplay()
+        x, y, _ = ren.GetDisplayPoint()
+        win._on_draw_click(x, y)
+    assert len(win.slice_dig.current) == 4 and len(sc.sketch) == 4
+    win.slice_draw_undo()
+    assert len(win.slice_dig.current) == 3
+    win.slice_draw_finish()
+    assert len(win.digitized) == 1
+    e = win.digitized[0]
+    assert e.layer == "FENETRES" and e.closed and len(e.points) == 3
+    win.slice_draw_undo()          # rouvre le polygone
+    assert not win.digitized and len(win.slice_dig.current) == 3
+    win.slice_draw_finish()
+    out = TMP / "tranche_win.dxf"
+    from lidar_app import dxf_io as dx
+    dx.write_dxf(out, win._export_list())
+    assert any(b.layer == "FENETRES" for b in dx.read_entities(out))
+    win.cb_slice_cmap.setCurrentIndex(1)
+    win.slice_auto_scale()
+    win.slice_exit()
+    assert sc.slice is None
+    win.close()
+    app.processEvents()
+
+
 def main() -> int:
     tests = [(n, f) for n, f in globals().items()
              if n.startswith("test_") and callable(f)]

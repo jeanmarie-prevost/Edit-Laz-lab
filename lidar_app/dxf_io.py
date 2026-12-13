@@ -46,7 +46,8 @@ def write_dxf(path: str | Path, entities: list[Entity], ucs=None) -> None:
     msp = doc.modelspace()
     for e in entities:
         if e.layer not in doc.layers:
-            doc.layers.add(e.layer)
+            from .slice3d import LAYER_PRESETS
+            doc.layers.add(e.layer, color=LAYER_PRESETS.get(e.layer, 7))
         pts = [tuple(map(float, p)) for p in e.points]
         msp.add_polyline3d(pts, close=e.closed, dxfattribs={"layer": e.layer})
     doc.saveas(str(path))

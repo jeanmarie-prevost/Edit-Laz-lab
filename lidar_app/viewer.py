@@ -10,6 +10,10 @@ Utilisation autonome :
 Clavier : z/Z tranche horizontale (descendre/monter), x/X et y/Y coupes
 verticales, c nuage complet, f façades on/off, h vue Accueil.
 
+Une tranche de façade (``set_slice``) peut être isolée et colorée par
+profondeur ; on y dessine des polylignes 3D accrochées aux points
+(``start_drawing``, ``pick_slice_point``, ``set_sketch``).
+
 Les coupes sont faites dans le SCU courant (``scene.set_ucs``). Un cube de
 navigation cliquable est affiché en haut à droite (``enable_navcube``).
 """
@@ -61,11 +65,22 @@ class LidarScene:
         self._ucs_icon = None
         self._pick = None  # (nb restant, rappel, points)
         self._pick_tag = None
+        # Tranche 3D de façade (voir ``slice3d``) et saisie dans la vue 3D.
+        self.slice = None            # slice3d.FacadeSlice ou None
+        self.slice_cmap = "jet_r"
+        self.slice_point_size = 3.0
+        self.sketch: list[np.ndarray] = []   # sommets de l'entité en cours (SCG)
+        self.sketch_closed = False
+        self._slice_local = None     # points de la tranche, float32 locaux
+        self._draw_tags = []
+        self._draw_styles = {}
 
     # -- données ------------------------------------------------------------
     def set_cloud(self, cloud: PointCloud) -> None:
+        self.stop_drawing()
         self.cloud = cloud
         self.facades, self.entities = [], []
+        self.slice, self._slice_local, self.sketch = None, None, []
         lo, hi = cloud.bounds
         # Affichage en coordonnées locales : évite la perte de précision float32
         # de VTK avec des coordonnées projetées (Lambert, UTM...).
@@ -192,7 +207,173 @@ class LidarScene:
     def set_facades(self, facades: list[Facade]) -> None:
         self.facades = facades
         self.highlight = None
+        self.slice, self._slice_local = None, None
         self.refresh()
+
+    # -- tranche 3D de façade ---------------------------------------------------
+    def set_slice(self, facade_slice, view: bool = True) -> None:
+        """Isole une tranche de façade (``slice3d.FacadeSlice``) : seuls ses
+        points sont affichés, colorés par profondeur. ``view`` place la
+        caméra face au mur, vue de l'extérieur. ``None`` revient au nuage."""
+        self.slice = facade_slice
+        self._slice_local = None
+        if facade_slice is not None:
+            self._slice_local = (self.cloud.xyz[facade_slice.indices]
+                                 - self._offset).astype(np.float32)
+        self.refresh()
+        if view and facade_slice is not None:
+            self.view_facade(facade_slice.facade)
+
+    def view_facade(self, facade) -> None:
+        """Caméra face à la façade (regard vers l'intérieur, Z vers le haut)."""
+        from .navcube import set_camera_view
+
+        ren = self.plotter.renderer
+        set_camera_view(ren, (0, 0, 1), UCS.from_facade(facade, vertical=True))
+        if self._slice_local is not None and len(self._slice_local):
+            # Cadrage sur la tranche seule (pas sur l'icône SCU).
+            lo = self._slice_local.min(axis=0)
+            hi = self._slice_local.max(axis=0)
+            ren.ResetCamera(lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
+            ren.GetActiveCamera().Zoom(1.25)
+            ren.ResetCameraClippingRange()
+        self.plotter.camera_set = True
+        self.plotter.render()
+
+    def slice_points(self) -> np.ndarray:
+        """Points de la tranche en coordonnées réelles (SCG)."""
+        return self._slice_local.astype(np.float64) + self._offset
+
+    # -- dessin dans la vue 3D -------------------------------------------------
+    def display_ray(self, x: float, y: float):
+        """Rayon de vue sous le pixel (x, y) : (origine SCG, direction,
+        taille d'un pixel, taille d'un pixel par mètre de distance)."""
+        ren = self.plotter.renderer
+        cam = ren.GetActiveCamera()
+
+        def world(z):
+            ren.SetDisplayPoint(float(x), float(y), z)
+            ren.DisplayToWorld()
+            w = np.array(ren.GetWorldPoint(), dtype=np.float64)
+            return w[:3] / (w[3] or 1.0)
+
+        p0, p1 = world(0.0), world(1.0)
+        h = max(1, ren.GetSize()[1])
+        if cam.GetParallelProjection():
+            origin = p0
+            px_size, px_per_t = 2.0 * cam.GetParallelScale() / h, 0.0
+        else:
+            origin = np.array(cam.GetPosition(), dtype=np.float64)
+            px_size = 0.0
+            px_per_t = 2.0 * np.tan(np.radians(cam.GetViewAngle()) / 2) / h
+        return origin + self._offset, p1 - p0, px_size, px_per_t
+
+    def pick_slice_point(self, x: float, y: float, radius_px: float = 6.0,
+                         prefer: str = "front", extra=None):
+        """Point de la tranche (ou de ``extra``, sommets existants, prioritaires)
+        sous le pixel (x, y). Renvoie un point SCG ou None."""
+        o, d, ps, pt = self.display_ray(x, y)
+        if extra is not None and len(extra):
+            from .slice3d import pick_on_ray
+            k = pick_on_ray(np.asarray(extra) - self._offset, o - self._offset,
+                            d, radius_px * 1.5, ps, pt, prefer="nearest")
+            if k is not None:
+                return np.asarray(extra[k], dtype=np.float64)
+        if self._slice_local is None:
+            return None
+        from .slice3d import pick_on_ray
+        k = pick_on_ray(self._slice_local, o - self._offset, d, radius_px,
+                        ps, pt, prefer=prefer)
+        if k is None:
+            return None
+        return self._slice_local[k].astype(np.float64) + self._offset
+
+    def start_drawing(self, on_click, on_finish=None) -> bool:
+        """Mode dessin : un clic gauche sans glisser appelle ``on_click(x, y)``
+        (pixels VTK), un clic droit sans glisser ``on_finish()``. Glisser
+        garde la navigation (rotation, zoom, déplacement)."""
+        self.stop_drawing()
+        iren = getattr(getattr(self.plotter, "iren", None), "interactor", None)
+        if iren is None:
+            return False
+        press = {}
+        styles = {}
+
+        # Le style d'interaction capte le relâchement du bouton (GrabFocus) :
+        # on observe l'appui sur l'interacteur et la fin d'interaction
+        # (rotation, zoom ou déplacement, même sans mouvement) sur le style.
+        def end(_style, _evt):
+            start = press.pop("btn", None)
+            if start is None:
+                return
+            button, x0, y0 = start
+            x, y = iren.GetEventPosition()
+            if abs(x - x0) + abs(y - y0) > 4:
+                return  # c'était un glisser : navigation
+            if self.navcube is not None and \
+                    self.navcube.region_at(x, y) is not None:
+                return
+            if button == "left":
+                on_click(x, y)
+            elif on_finish is not None:
+                on_finish()
+
+        def down(obj, evt):
+            x, y = obj.GetEventPosition()
+            button = "left" if evt.startswith("Left") else "right"
+            if button == "left" and (obj.GetShiftKey() or obj.GetControlKey()):
+                press.pop("btn", None)  # Maj / Ctrl + gauche : déplacement
+                return
+            press["btn"] = (button, x, y)
+            style = obj.GetInteractorStyle()
+            if style is not None and id(style) not in styles:
+                styles[id(style)] = (style, style.AddObserver(
+                    "EndInteractionEvent", end))
+
+        self._draw_styles = styles
+        for evt in ("LeftButtonPressEvent", "RightButtonPressEvent"):
+            self._draw_tags.append(iren.AddObserver(evt, down, 10.0))
+        return True
+
+    @property
+    def drawing(self) -> bool:
+        return bool(self._draw_tags)
+
+    def stop_drawing(self) -> None:
+        iren = getattr(getattr(self.plotter, "iren", None), "interactor", None)
+        if iren is not None:
+            for t in self._draw_tags:
+                iren.RemoveObserver(t)
+        for style, tag in getattr(self, "_draw_styles", {}).values():
+            style.RemoveObserver(tag)
+        self._draw_styles = {}
+        self._draw_tags = []
+
+    def set_sketch(self, points, closed: bool = False) -> None:
+        """Entité en cours de saisie (jaune), mise à jour sans tout redessiner."""
+        self.sketch = [np.asarray(p, dtype=np.float64) for p in points]
+        self.sketch_closed = closed
+        self._draw_sketch()
+        self.plotter.render()
+
+    def _draw_sketch(self) -> None:
+        import pyvista as pv
+
+        p = self.plotter
+        for name in ("sketch_line", "sketch_pts"):
+            p.remove_actor(name, reset_camera=False, render=False)
+        if not self.sketch:
+            return
+        pts = (np.array(self.sketch) - self._offset).astype(np.float32)
+        p.add_points(pts, color="#ffd400", point_size=10,
+                     render_points_as_spheres=True, reset_camera=False,
+                     pickable=False, name="sketch_pts")
+        n = len(pts)
+        if n >= 2:
+            ids = list(range(n)) + ([0] if self.sketch_closed and n >= 3 else [])
+            line = pv.PolyData(pts, lines=[len(ids)] + ids)
+            p.add_mesh(line, color="#ffd400", line_width=3, reset_camera=False,
+                       pickable=False, name="sketch_line")
 
     def set_entities(self, entities: list[Entity]) -> None:
         self.entities = list(entities)
@@ -222,6 +403,10 @@ class LidarScene:
 
     def visible_mask(self) -> np.ndarray:
         xyz = self.cloud.xyz
+        if self.slice is not None:
+            m = np.zeros(len(xyz), dtype=bool)
+            m[self.slice.indices] = True
+            return m
         if self.mode != "full" and not self.ucs.is_world:
             return ucs_slice(xyz, self.ucs, self.mode, self.position[self.mode],
                              self.thickness)
@@ -237,6 +422,9 @@ class LidarScene:
         pas dépasser ``max_display_points`` (la carte graphique et VTK
         saturent au-delà de quelques millions de points)."""
         n_max = self.max_display_points
+        if self.slice is not None:
+            idx = self.slice.indices
+            return idx[:: max(1, int(np.ceil(len(idx) / n_max)))]
         if self.mode == "full":
             n = len(self.cloud)
             return np.arange(0, n, max(1, int(np.ceil(n / n_max))))
@@ -248,7 +436,9 @@ class LidarScene:
     def status_text(self) -> str:
         if self.cloud is None:
             return "Aucun nuage chargé"
-        if self.mode == "full":
+        if self.slice is not None:
+            cut = self.slice.label()
+        elif self.mode == "full":
             cut = "nuage complet"
         else:
             cut = (f"coupe {self.mode.upper()} = {self.position[self.mode]:.2f} m "
@@ -258,7 +448,7 @@ class LidarScene:
         txt = f"{_fmt(n)} points chargés"
         if self.cloud.step > 1:
             txt += f" (1 sur {self.cloud.step})"
-        if self.mode != "full" or shown < n:
+        if self.mode != "full" or shown < n or self.slice is not None:
             txt += f", {_fmt(shown)} affichés"
         if not self.ucs.is_world:
             cut += f" — SCU : {self.ucs.name}"
@@ -275,7 +465,25 @@ class LidarScene:
             return
         idx = self.display_indices()
         self._shown = len(idx)
-        if len(idx):
+        if len(idx) and self.slice is not None:
+            sl = self.slice
+            step = max(1, int(np.ceil(len(sl) / self.max_display_points)))
+            poly = pv.PolyData(self._slice_local[::step])
+            poly["Profondeur (m)"] = sl.depth[::step]
+            dmax = sl.dmax if sl.dmax > sl.dmin else sl.dmin + 0.01
+            p.add_mesh(poly, scalars="Profondeur (m)", cmap=self.slice_cmap,
+                       clim=(sl.dmin, dmax), point_size=self.slice_point_size,
+                       render_points_as_spheres=False,
+                       scalar_bar_args={"title": "Profondeur (m)\n",
+                                        "vertical": True, "fmt": "%.2f",
+                                        "position_x": 0.9,
+                                        "position_y": 0.05, "height": 0.4,
+                                        "width": 0.04, "n_labels": 5,
+                                        "title_font_size": 12,
+                                        "label_font_size": 11,
+                                        "color": ("white" if self._dark_bg()
+                                                  else "black")})
+        elif len(idx):
             pts = (self.cloud.xyz[idx] - self._offset).astype(np.float32)
             poly = pv.PolyData(pts)
             if self.cloud.rgb is not None:
@@ -286,7 +494,7 @@ class LidarScene:
                 poly["Z"] = self.cloud.xyz[idx, 2]
                 p.add_mesh(poly, scalars="Z", cmap="viridis",
                            point_size=self.point_size, show_scalar_bar=False)
-        if self.show_facades:
+        if self.show_facades and self.slice is None:
             for k, f in enumerate(self.facades):
                 rect = facade_rect_xyz(f) - self._offset
                 face = pv.PolyData(rect, faces=[4, 0, 1, 2, 3])
@@ -302,8 +510,11 @@ class LidarScene:
                 continue
             ids = list(range(n)) + ([0] if e.closed else [])
             line = pv.PolyData(pts, lines=[len(ids)] + ids)
-            p.add_mesh(line, color=ENTITY_COLORS.get(e.kind, "white"),
-                       line_width=3)
+            # Sur une tranche colorée par profondeur, entités en blanc.
+            color = ("white" if self.slice is not None
+                     else ENTITY_COLORS.get(e.kind, "white"))
+            p.add_mesh(line, color=color, line_width=3, pickable=False)
+        self._draw_sketch()
         if self.pick_markers:
             m = np.array(self.pick_markers) - self._offset
             p.add_points(m.astype(np.float32), color="#ffd400", point_size=14,

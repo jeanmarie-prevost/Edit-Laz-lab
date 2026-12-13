@@ -169,6 +169,7 @@ Mesuré sur un nuage de 40 millions de points (LAZ de 180 Mo) : ouverture en 4 s
 | `FACADES` | contours des façades détectées | vert (3) |
 | `FACADE_LIGNES` | lignes digitalisées | rouge (1) |
 | `FACADE_POLYGONES` | polygones digitalisés | bleu (5) |
+| `FENETRES`, `PORTES`, `BALCONS`, `CORNICHES`, `MODENATURE`, `DESCENTES_EP`, `DIVERS` | éléments dessinés dans la tranche 3D (calque au choix, nom libre possible) | cyan (4), magenta (6), orange (30), jaune (2), gris (8), bleu clair (140), blanc (7) |
 
 **GeoJSON** : `LineString` et `Polygon` avec coordonnées 3D, propriétés `kind`, `layer`, `facade_id`. Lisible dans QGIS. Si le LAS contient un CRS (et que `pyproj` est installé), son WKT est ajouté dans un champ informatif `crs_wkt`.
 
@@ -229,6 +230,32 @@ Enfin, un petit plan parallèle à une façade, à moins de 0,6 m d'elle et avec
 
 Pour essayer : `python demo_data.py relief.laz --relief` crée un bâtiment avec vitrages en retrait de 20 cm, petits bois et appuis saillants de 5 cm.
 
+## Dessin DXF dans la tranche 3D d'une façade
+
+Au lieu de digitaliser sur l'image à plat, on peut dessiner directement dans le nuage, en 3D, sur une **tranche** qui ne garde que la façade et son épaisseur. Panneau **Tranche 3D de façade : dessin DXF dans le nuage** :
+
+1. Sélectionnez une façade détectée, réglez « Relief : devant » et « Relief : derrière » (panneau Façades) puis **Isoler la tranche**. Seuls les points de cette bande restent affichés, colorés par profondeur avec la même palette et la même échelle que les orthoimages PNG/TIFF (arc-en-ciel : mur bleu, retraits vers le cyan, le jaune puis le rouge). La vue se place face au mur, en projection parallèle.
+2. Réglez au besoin la **palette**, l'**échelle** (de / à, bouton Auto) et la **taille des points**.
+3. Cochez **Dessiner dans la vue 3D**, choisissez l'entité (polygone fermé ou polyligne ouverte) et le **calque** (`FENETRES`, `PORTES`, `BALCONS`…, ou un nom libre).
+4. Dessinez :
+   - clic gauche : sommet **accroché au point du nuage** sous le curseur (coordonnées réelles X, Y, Z du point, affichées dans la barre d'état avec sa profondeur) ;
+   - clic droit ou Entrée : terminer l'entité ; un clic sur le premier sommet ferme aussi le polygone ;
+   - Retour arrière : annuler le dernier sommet (puis rouvrir l'entité précédente) ; Échap : abandonner l'entité en cours ;
+   - glisser avec le bouton gauche, la molette ou Maj + gauche garde la rotation, le zoom et le déplacement : on peut tourner autour de la façade pour viser un tableau, un appui ou un vitrage.
+5. **Exporter DXF / GeoJSON…** : les entités sont écrites en polylignes 3D, en coordonnées réelles, sur leur calque.
+
+Options de saisie :
+
+| Option | Rôle |
+|---|---|
+| Accrochage | « point visible » : le point le plus proche de la caméra sous le curseur (la surface que l'on voit) ; « le plus proche du curseur » : le point le plus près du rayon visé, quelle que soit sa profondeur |
+| Rayon d'accrochage | distance maximale, en pixels écran, entre le curseur et le point accroché |
+| Profondeur | « point accroché » (3D réel) ; « même profondeur que le 1er sommet » (contour plan, par exemple le fond d'un tableau de fenêtre) ; « profondeur fixe » (valeur saisie, en m, négative = en retrait) |
+| Ortho | chaque segment est horizontal ou vertical dans le plan de la façade |
+| Accrocher aux sommets déjà saisis | un clic près d'un sommet existant le reprend exactement (contours jointifs) |
+
+« Exporter la coupe (LAZ) » écrit les points de la tranche quand elle est active. **Nuage complet** revient à l'affichage normal.
+
 ## Tests
 
 Les tests n'ont pas besoin d'écran :
@@ -237,7 +264,7 @@ Les tests n'ont pas besoin d'écran :
 python tests/test_core.py      # ou : python -m pytest tests
 ```
 
-Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON, les conversions SCU, les vues du cube de navigation et le relief des façades (bande de profondeur, carte de relief, saisie à une profondeur). Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
+Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage de démonstration, la cohérence des coordonnées 3D, la digitalisation, les allers-retours DXF et GeoJSON, les conversions SCU, les vues du cube de navigation le relief des façades (bande de profondeur, carte de relief, saisie à une profondeur) et le dessin dans la tranche 3D (accrochage au point visé, contraintes de profondeur et ortho, calques DXF). Le rendu 3D et la fenêtre Qt sont aussi testés quand un contexte OpenGL est disponible (sinon ignorés). Ils tournent sur Windows, Linux et macOS via GitHub Actions.
 
 ## Organisation du code
 
@@ -252,13 +279,13 @@ Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage d
 | `lidar_app/relief.py` | bande de profondeur autour d'une façade, carte de relief, ombrage, coupe, orthoimage PNG + calage |
 | `lidar_app/ucs.py` | SCU (repère utilisateur), coupes et plans de travail dans le SCU |
 | `lidar_app/navcube.py` | cube de navigation cliquable |
+| `lidar_app/slice3d.py` | tranche 3D d'une façade, accrochage d'un clic au nuage, saisie de polylignes 3D |
 | `demo_data.py` | générateur de nuage synthétique |
 | `packaging/` | icône, gel PyInstaller, scripts des installateurs Windows / macOS / Linux |
 | `tests/test_core.py` | tests |
 
 ## Pistes
 
-- digitalisation directement dans la vue 3D ;
 - export Shapefile ;
 - signature des installateurs (Windows, Apple) ;
 - propagation du CRS dans le DXF.
