@@ -13,7 +13,35 @@ Interface : Qt (PySide6) avec une vue 3D VTK embarquée (pyvistaqt).
 
 ![Fenêtre principale](docs/gui.png)
 
-## Installation
+## Installation avec les installateurs (le plus simple)
+
+Les installateurs sont dans la page [Releases](https://github.com/jeanmarie-prevost/Edit-Laz-lab/releases) du dépôt. Ils contiennent tout (Python, Qt, VTK) : rien d'autre à installer. Après installation, « Lidar Façades » apparaît dans le menu des applications avec son icône.
+
+| Système | Fichier | Installation |
+|---|---|---|
+| Windows 10/11 (64 bits) | `LidarFacades-x.y.z-Windows-Setup.exe` | double-cliquer ; raccourcis menu Démarrer et bureau (option), désinstallation par Paramètres > Applications. Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » : cliquer sur *Informations complémentaires* puis *Exécuter quand même* (l'installateur n'est pas signé). |
+| Ubuntu / Debian | `lidar-facades_x.y.z_amd64.deb` | `sudo apt install ./lidar-facades_x.y.z_amd64.deb` ; désinstallation : `sudo apt remove lidar-facades`. Lancement aussi par `lidar-facades fichier.laz`. |
+| Autres Linux | `LidarFacades-x.y.z-x86_64.AppImage` | rendre exécutable (`chmod +x`) puis double-cliquer. Si rien ne se passe sous Ubuntu 22.04 ou plus récent : `sudo apt install libfuse2t64` (ou `libfuse2`). |
+| macOS (Apple Silicon M1 à M4) | `LidarFacades-x.y.z-macOS-arm64.dmg` | ouvrir le .dmg et glisser « Lidar Façades » dans Applications. Au premier lancement, macOS bloque une app non signée par Apple : clic droit sur l'app > *Ouvrir* > *Ouvrir*, ou Réglages Système > Confidentialité et sécurité > *Ouvrir quand même*. |
+
+Les installateurs sont construits par GitHub Actions (`.github/workflows/installers.yml`) :
+
+- pour publier une version : mettre à jour `__version__` dans `lidar_app/__init__.py`, puis créer et pousser un tag, par exemple `git tag v0.1.0 && git push origin v0.1.0`. La Release est créée automatiquement avec les trois installateurs ;
+- pour un essai sans publier : onglet *Actions* > *installateurs* > *Run workflow*, les fichiers sont téléchargeables dans les *Artifacts* du run.
+
+Construction locale (sur le système visé) :
+
+```bash
+pip install -r requirements.txt pyinstaller
+pyinstaller packaging/lidar_facades.spec --noconfirm      # → dist/LidarFacades
+bash packaging/linux/build_linux.sh dist/LidarFacades 0.1.0 installers    # Linux : .deb + AppImage
+bash packaging/macos/build_dmg.sh "dist/Lidar Façades.app" 0.1.0 installers   # macOS : .dmg
+iscc packaging\windows\lidar_facades.iss                    # Windows : Inno Setup 6
+```
+
+L'icône est générée par `python packaging/make_icons.py` (PNG, ICO, ICNS dans `packaging/icons/`).
+
+## Installation depuis les sources
 
 Python 3.10 ou plus récent est nécessaire.
 
@@ -225,11 +253,12 @@ Ils couvrent la lecture LAZ, les coupes, la détection des 4 façades du nuage d
 | `lidar_app/ucs.py` | SCU (repère utilisateur), coupes et plans de travail dans le SCU |
 | `lidar_app/navcube.py` | cube de navigation cliquable |
 | `demo_data.py` | générateur de nuage synthétique |
+| `packaging/` | icône, gel PyInstaller, scripts des installateurs Windows / macOS / Linux |
 | `tests/test_core.py` | tests |
 
 ## Pistes
 
 - digitalisation directement dans la vue 3D ;
 - export Shapefile ;
-- exécutable autonome (PyInstaller) ;
+- signature des installateurs (Windows, Apple) ;
 - propagation du CRS dans le DXF.

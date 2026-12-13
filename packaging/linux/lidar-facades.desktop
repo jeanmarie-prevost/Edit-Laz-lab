@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lidar Façades
+GenericName=Visionneuse de nuages LiDAR
+Comment=Lire des nuages LAS/LAZ, couper, détecter et digitaliser des façades
+Exec=lidar-facades %f
+Icon=lidar-facades
+Terminal=false
+Categories=Graphics;Science;Geoscience;
+MimeType=application/vnd.las;application/vnd.laszip;
+StartupWMClass=lidar-facades
+Keywords=lidar;las;laz;nuage;points;façade;dxf;
